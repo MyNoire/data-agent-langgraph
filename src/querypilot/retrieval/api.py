@@ -87,7 +87,8 @@ def retrieve_knowledge(request: RetrievalRequest, settings: KnowledgeStorageSett
         （请求没有开启重排时为 None；开启了但没有候选时仍写明，表示这次请求按哪套配置执行）。有 Hit 时 outcome 为 matched，hits 按 rank 从 1 连续排列；否则为 no_match。
     异常：
         KnowledgeRetrievalError：lexical 或 hybrid 查询没有有效词时为 input_error（hybrid 不调用
-        Embedding 服务）；需要自己创建 Embedder 或 Reranker 时缺配置或缺 openai SDK 为 configuration_error；当前 Profile 没有向量时为 embedding_missing；嵌入查询失败时为
+        Embedding 服务）；需要自己创建 Embedder 或 Reranker 时，配置缺失或不合格、缺 openai SDK 为
+        configuration_error；当前 Profile 没有向量时为 embedding_missing；嵌入查询失败时为
         embedding_error，不退回 BM25；重排失败时为 rerank_error，不退回未重排的结果；范围不存在或
         不匹配、超出资源上限、连接或权限等读取失败时，沿用读取层的错误类别。
     副作用：

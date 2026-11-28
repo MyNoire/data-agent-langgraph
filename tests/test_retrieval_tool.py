@@ -440,13 +440,22 @@ _SERVICE_ENV = {
 _READER_DSN = "postgresql://querypilot_kb_reader:s3cret-pass@127.0.0.1:9/querypilot_knowledge"
 
 
-@pytest.mark.parametrize("missing", ["EMBEDDING", "RERANK", "KNOWLEDGE_READ_DSN", "openai", "psycopg"],
-                         ids=["no-embedding-config", "no-rerank-config", "no-reader-dsn", "no-openai-sdk",
-                              "no-psycopg-driver"])
-def test_missing_configuration_or_dependency_is_reported_as_a_configuration_error(tmp_path, monkeypatch, missing):
+_EMBEDDING_ENV = [name for name in _SERVICE_ENV if name.startswith("QUERYPILOT_EMBEDDING_")]
+_RERANK_ENV = [name for name in _SERVICE_ENV if name.startswith("QUERYPILOT_RERANK_")]
+
+
+@pytest.mark.parametrize("unset_env,blocked_module", [
+    (_EMBEDDING_ENV, None),
+    (_RERANK_ENV, None),
+    (["QUERYPILOT_KNOWLEDGE_READ_DSN"], None),
+    ([], "openai"),
+    ([], "psycopg"),
+], ids=["no-embedding-config", "no-rerank-config", "no-reader-dsn", "no-openai-sdk", "no-psycopg-driver"])
+def test_missing_configuration_or_dependency_is_reported_as_a_configuration_error(
+        tmp_path, monkeypatch, unset_env, blocked_module):
     """输入：用真实的检索和表 Chunk 读取；工作目录换到临时目录（不读开发机的 .env），配置只来自环境变量。
     分别缺 Embedding 配置、Rerank 配置、reader 连接串，或缺 openai SDK、psycopg 驱动；其余配置齐全，
-    服务和知识库都指向本机一个不监听的端口。
+    服务和知识库都指向本机一个不监听的端口（以防哪天改成先联网，测试也不会挂住或连到真实服务）。
 
     输出：tool 不抛错，返回 configuration_error、不要重试；不是"请修正参数"的框架提示；
     文本不含查询原文、配置值和连接串。
@@ -456,17 +465,18 @@ def test_missing_configuration_or_dependency_is_reported_as_a_configuration_erro
     from querypilot.querying.api import build_retrieval_tool
 
     monkeypatch.chdir(tmp_path)
-    for name in [*_SERVICE_ENV, "QUERYPILOT_KNOWLEDGE_READ_DSN"]:
-        monkeypatch.delenv(name, raising=False)
-    for name, value in _SERVICE_ENV.items():
-        if f"_{missing}_" not in name:
+    configured = {**_SERVICE_ENV, "QUERYPILOT_KNOWLEDGE_READ_DSN": _READER_DSN}
+    for name, value in configured.items():
+        if name in unset_env:
+            monkeypatch.delenv(name, raising=False)
+        else:
             monkeypatch.setenv(name, value)
-    if missing != "KNOWLEDGE_READ_DSN":
-        monkeypatch.setenv("QUERYPILOT_KNOWLEDGE_READ_DSN", _READER_DSN)
     monkeypatch.setenv("QUERYPILOT_KNOWLEDGE_CONNECT_TIMEOUT_S", "1")
-    if missing in ("openai", "psycopg"):
-        for module in [name for name in sys.modules if name == missing or name.startswith(missing + ".")] or [missing]:
-            monkeypatch.setitem(sys.modules, module, None)   # 再导入时抛 ImportError，相当于没装
+    if blocked_module:
+        # sys.modules 里的值为 None 时，再导入会抛 ImportError，相当于没装；已加载的子模块也一并屏蔽。
+        loaded = [name for name in sys.modules if name.startswith(blocked_module + ".")]
+        for module in [blocked_module, *loaded]:
+            monkeypatch.setitem(sys.modules, module, None)
 
     message = _call_tool(build_retrieval_tool(), _serving(tmp_path), {"query": "order totals"})
 
