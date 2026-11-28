@@ -5,6 +5,8 @@ from hashlib import sha256
 import time
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from querypilot.knowledge.api import (
     Embedder, EmbeddingError, EmbeddingSettings, KnowledgeReadError, KnowledgeScope, KnowledgeStorageSettings,
     OpenAIEmbedder, ReadSession, open_read_scope,
@@ -23,6 +25,26 @@ from .models import (
     build_retrieval_request,
     hit_table,
 )
+
+
+def _default_embedder() -> Embedder:
+    """按 QUERYPILOT_EMBEDDING_* 创建 OpenAIEmbedder。
+
+    异常：缺配置（配置校验失败）或缺 openai SDK 时为 KnowledgeRetrievalError(configuration_error)，消息不含配置值，
+    原因在异常链里。只在创建客户端时归类，不联网。
+    """
+    try:
+        return OpenAIEmbedder(EmbeddingSettings())
+    except (ValidationError, ImportError) as exc:
+        raise KnowledgeRetrievalError("configuration_error", "Embedding 服务的配置缺失或依赖不可用") from exc
+
+
+def _default_reranker() -> Reranker:
+    """按 QUERYPILOT_RERANK_* 创建 SiliconFlowReranker；缺配置或缺 openai SDK 时同样为 configuration_error。"""
+    try:
+        return SiliconFlowReranker(RerankSettings())
+    except (ValidationError, ImportError) as exc:
+        raise KnowledgeRetrievalError("configuration_error", "Reranker 服务的配置缺失或依赖不可用") from exc
 
 
 def _vector_rows(session: ReadSession, request: RetrievalRequest, embedder: Embedder, limit: int) -> list[dict]:
@@ -65,7 +87,7 @@ def retrieve_knowledge(request: RetrievalRequest, settings: KnowledgeStorageSett
         （请求没有开启重排时为 None；开启了但没有候选时仍写明，表示这次请求按哪套配置执行）。有 Hit 时 outcome 为 matched，hits 按 rank 从 1 连续排列；否则为 no_match。
     异常：
         KnowledgeRetrievalError：lexical 或 hybrid 查询没有有效词时为 input_error（hybrid 不调用
-        Embedding 服务）；当前 Profile 没有向量时为 embedding_missing；嵌入查询失败时为
+        Embedding 服务）；需要自己创建 Embedder 或 Reranker 时缺配置或缺 openai SDK 为 configuration_error；当前 Profile 没有向量时为 embedding_missing；嵌入查询失败时为
         embedding_error，不退回 BM25；重排失败时为 rerank_error，不退回未重排的结果；范围不存在或
         不匹配、超出资源上限、连接或权限等读取失败时，沿用读取层的错误类别。
     副作用：
@@ -79,9 +101,9 @@ def retrieve_knowledge(request: RetrievalRequest, settings: KnowledgeStorageSett
         # 先提取查询词：没有有效词时在创建 embedder、打开会话之前就报 input_error。
         terms = _text.query_terms(request.query) if uses_terms else None
         if uses_vectors and embedder is None:
-            embedder = OpenAIEmbedder(EmbeddingSettings())
+            embedder = _default_embedder()
         if request.rerank and reranker is None:
-            reranker = SiliconFlowReranker(RerankSettings())
+            reranker = _default_reranker()
         # 开启重排时先取固定数量的候选，重排后再截到 top_k。
         limit = _rerank.RERANK_CANDIDATES if request.rerank else request.top_k
         with open_read_scope(request.scope, settings or KnowledgeStorageSettings()) as session:

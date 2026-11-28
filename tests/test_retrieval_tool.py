@@ -429,3 +429,50 @@ def test_a_failure_while_reading_table_chunks_keeps_its_category_and_tells_the_m
     assert "命中的表: " not in message.content
     assert len(requests) == 1
     assert reads == [(SHOP_SCOPE, ["orders"])]
+
+
+_SERVICE_ENV = {
+    f"QUERYPILOT_{service}_{name}": value
+    for service in ("EMBEDDING", "RERANK")
+    for name, value in (("BASE_URL", "http://127.0.0.1:9/v1"), ("MODEL", "not-a-real-model"),
+                        ("API_KEY", "not-a-real-key"))
+}
+_READER_DSN = "postgresql://querypilot_kb_reader:s3cret-pass@127.0.0.1:9/querypilot_knowledge"
+
+
+@pytest.mark.parametrize("missing", ["EMBEDDING", "RERANK", "KNOWLEDGE_READ_DSN", "openai", "psycopg"],
+                         ids=["no-embedding-config", "no-rerank-config", "no-reader-dsn", "no-openai-sdk",
+                              "no-psycopg-driver"])
+def test_missing_configuration_or_dependency_is_reported_as_a_configuration_error(tmp_path, monkeypatch, missing):
+    """输入：用真实的检索和表 Chunk 读取；工作目录换到临时目录（不读开发机的 .env），配置只来自环境变量。
+    分别缺 Embedding 配置、Rerank 配置、reader 连接串，或缺 openai SDK、psycopg 驱动；其余配置齐全，
+    服务和知识库都指向本机一个不监听的端口。
+
+    输出：tool 不抛错，返回 configuration_error、不要重试；不是"请修正参数"的框架提示；
+    文本不含查询原文、配置值和连接串。
+    """
+    import sys
+
+    from querypilot.querying.api import build_retrieval_tool
+
+    monkeypatch.chdir(tmp_path)
+    for name in [*_SERVICE_ENV, "QUERYPILOT_KNOWLEDGE_READ_DSN"]:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in _SERVICE_ENV.items():
+        if f"_{missing}_" not in name:
+            monkeypatch.setenv(name, value)
+    if missing != "KNOWLEDGE_READ_DSN":
+        monkeypatch.setenv("QUERYPILOT_KNOWLEDGE_READ_DSN", _READER_DSN)
+    monkeypatch.setenv("QUERYPILOT_KNOWLEDGE_CONNECT_TIMEOUT_S", "1")
+    if missing in ("openai", "psycopg"):
+        for module in [name for name in sys.modules if name == missing or name.startswith(missing + ".")] or [missing]:
+            monkeypatch.setitem(sys.modules, module, None)   # 再导入时抛 ImportError，相当于没装
+
+    message = _call_tool(build_retrieval_tool(), _serving(tmp_path), {"query": "order totals"})
+
+    assert message.status != "error"
+    assert "类别: configuration_error" in message.content
+    assert "不要重试" in message.content
+    for secret in ("order totals", "not-a-real-key", "not-a-real-model", "127.0.0.1", "s3cret-pass",
+                   "querypilot_kb_reader"):
+        assert secret not in message.content
