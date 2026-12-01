@@ -70,7 +70,7 @@ uv run pytest tests --ignore=tests/integration -q
 
 把 `.env.example` 复制为 `.env` 再填写配置。各功能需要的准备：
 
-- **SQL 查询和 SQL 评测**：BIRD Mini-Dev 的 SQLite 库，用 `querypilot data bird ...` 准备，以及一个 OpenAI 兼容的模型服务。`eval direct --provider fixture` 不调用模型，只验证评测管线。
+- **SQL 查询和 SQL 评测**：BIRD Mini-Dev 的 SQLite 库，用 `querypilot data bird ...` 准备，以及一个 OpenAI 兼容的模型服务。自己的 SQLite 库放进数据目录后用 `querypilot data register --database-id <id> --path <文件>` 登记；登记是管理操作，HTTP 不提供。`eval direct --provider fixture` 不调用模型，只验证评测管线。
 - **知识库和检索**：PostgreSQL 18 + pg_search 0.26.4（`compose.yaml`，安装说明见 [docs/operations/pg-search.md](docs/operations/pg-search.md)），以及 `.env` 里三个角色的 DSN。
 - **集成测试**：`uv run pytest tests/integration --require-postgres`。
 

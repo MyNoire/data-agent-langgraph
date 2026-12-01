@@ -138,8 +138,14 @@ def create_parser() -> argparse.ArgumentParser:
             command.add_argument("--scope-file", type=Path)
         command.set_defaults(command=f"knowledge.store.{name}")
 
-    data = _artifacts(groups.add_parser("data", help="BIRD数据准备；不自动下载或重冻结"))
-    bird = _artifacts(data.add_subparsers(dest="data_group", required=True).add_parser("bird"))
+    data = _artifacts(groups.add_parser("data", help="登记业务库；BIRD数据准备（不自动下载或重冻结）"))
+    data_groups = data.add_subparsers(dest="data_group", required=True)
+    register = _artifacts(data_groups.add_parser(
+        "register", help="登记数据目录里的一个 SQLite 业务库（管理操作，HTTP 不提供）"))
+    register.add_argument("--database-id", required=True, help="小写字母开头，只含小写字母、数字和下划线")
+    register.add_argument("--path", type=Path, required=True, help="SQLite 文件，必须在数据目录（QUERYPILOT_DATA_DIR）里")
+    register.set_defaults(command="data.register")
+    bird = _artifacts(data_groups.add_parser("bird"))
     bird_actions = bird.add_subparsers(dest="action", required=True)
     fetch = _artifacts(bird_actions.add_parser("fetch"))
     source = fetch.add_mutually_exclusive_group(required=True)
@@ -196,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
             from .commands.evaluation import run
         elif args.group == "knowledge":
             from .commands.knowledge import run
+        elif args.command == "data.register":
+            from .commands.register import run
         else:
             from .commands.data import run
         return run(args, settings)

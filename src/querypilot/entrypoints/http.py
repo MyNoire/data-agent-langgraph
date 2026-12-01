@@ -1,7 +1,9 @@
-"""Phase 0 HTTP 入口：健康检查、SQLite 注册、Schema 查询与受控 SQL 执行。"""
+"""业务用户的 HTTP 入口：健康检查、列出已登记的库、Schema 查询与受控 SQL 执行。
+
+登记数据库是管理操作，只在 CLI（querypilot data register）提供。
+"""
 
 import sqlite3
-from pathlib import Path
 from dataclasses import asdict
 from uuid import uuid4
 
@@ -13,13 +15,6 @@ from querypilot.databases.api import (
     QueryLimitError, execute_sql, DatabaseRegistry, RegistryError, get_schema, SqlRejected,
 )
 
-
-
-class RegisterRequest(BaseModel):
-    """注册一个位于配置数据目录内的 SQLite 文件。"""
-
-    database_id: str
-    path: Path
 
 
 class QueryRequest(BaseModel):
@@ -35,7 +30,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     参数:
         settings: 可选运行配置；为空时从环境变量和 .env 读取。
     返回:
-        已注册健康检查、数据库和查询接口的 FastAPI 实例。
+        已注册健康检查、列库、Schema 和查询接口的 FastAPI 实例；不提供登记。
     """
     settings = settings or get_settings()
     registry = DatabaseRegistry(settings.data_dir)
@@ -94,23 +89,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             由 database_id 和 dialect 组成的对象列表。
         """
         return [{"database_id": key, "dialect": "sqlite"} for key in sorted(registry.list())]
-
-    @app.post("/databases", status_code=201)
-    def register(body: RegisterRequest):
-        """验证并登记一个位于数据目录内的 SQLite 文件。
-
-        参数:
-            body: 包含 database_id 和文件路径的请求体。
-        返回:
-            已登记的数据库 ID、方言与绝对路径。
-        异常:
-            HTTPException(400): ID、路径或 SQLite 文件无效。
-        """
-        try:
-            path = registry.register(body.database_id, body.path)
-        except (RegistryError, OSError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-        return {"database_id": body.database_id, "dialect": "sqlite", "path": str(path)}
 
     @app.get("/databases/{database_id}/schema")
     def schema(database_id: str):
