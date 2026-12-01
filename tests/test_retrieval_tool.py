@@ -5,7 +5,6 @@ ToolNode 在这里只充当调用方：tool 没有接进查询图。
 
 import json
 import re
-import sqlite3
 from typing import Annotated, TypedDict
 
 import langsmith
@@ -23,7 +22,7 @@ from querypilot.retrieval.api import RetrievalRequest
 
 from test_graph_knowledge_source import CUSTOMERS_TABLE, ORDERS_TABLE, _hit
 from test_graph_retrieval_source import ORDERS_HITS, _recording_retriever, _recording_table_reader
-from test_serving_startup import CLUB_SCOPE, SHOP_SCOPE, prepare_serving
+from test_serving_startup import CLUB_SCOPE, SHOP_SCOPE, execute_sql, prepare_serving
 
 ORDERS_CONTEXT = '''表 "orders"
   表用途: 记录客户下的订单及金额。
@@ -495,9 +494,7 @@ def test_a_database_whose_structure_changed_since_its_corpus_was_built_is_stale_
     from querypilot.querying.api import build_retrieval_tool
 
     path, settings = prepare_serving(tmp_path)
-    with sqlite3.connect(settings.data_dir / "shop.db") as connection:
-        connection.execute("ALTER TABLE orders ADD COLUMN discount REAL")
-    connection.close()
+    execute_sql(settings.data_dir / "shop.db", "ALTER TABLE orders ADD COLUMN discount REAL")
     context = start_serving(path, settings)
     requests, reads = [], []
     tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
@@ -523,11 +520,8 @@ def test_a_database_whose_data_changed_but_not_its_structure_is_still_usable(tmp
     from querypilot.querying.api import build_retrieval_tool
 
     path, settings = prepare_serving(tmp_path)
-    with sqlite3.connect(settings.data_dir / "shop.db") as connection:
-        connection.execute("INSERT INTO customers (id, name) VALUES (1, 'a'), (2, 'b')")
-        connection.execute("INSERT INTO orders (id, customer_id, total) VALUES (1, 1, 9.5)")
-        connection.execute("DELETE FROM customers WHERE id = 2")
-    connection.close()
+    execute_sql(settings.data_dir / "shop.db", "INSERT INTO customers (id, name) VALUES (1, 'a'), (2, 'b')",
+                "INSERT INTO orders (id, customer_id, total) VALUES (1, 1, 9.5)", "DELETE FROM customers WHERE id = 2")
     requests = []
     tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
                                 table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}))
@@ -554,9 +548,7 @@ def _corrupt_shop_file(data_dir):
 
 
 def _add_a_view_to_shop(data_dir):
-    with sqlite3.connect(data_dir / "shop.db") as connection:
-        connection.execute("CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100")
-    connection.close()
+    execute_sql(data_dir / "shop.db", "CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100")
 
 
 @pytest.mark.parametrize("break_shop", [_unregister_shop, _delete_shop_file, _corrupt_shop_file, _add_a_view_to_shop],
@@ -605,9 +597,7 @@ def test_the_structure_is_checked_once_at_startup_without_writing_to_the_databas
     context = start_serving(path, settings)
     assert shop_file.read_bytes() == before
 
-    with sqlite3.connect(shop_file) as connection:
-        connection.execute("ALTER TABLE orders ADD COLUMN discount REAL")
-    connection.close()
+    execute_sql(shop_file, "ALTER TABLE orders ADD COLUMN discount REAL")
     requests = []
     tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
                                 table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}))

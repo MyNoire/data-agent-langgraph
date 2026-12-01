@@ -26,6 +26,14 @@ SHOP = {"corpus_id": SHOP_SCOPE.corpus_id, "schema_version": SHOP_SCOPE.schema_v
 CLUB = {"corpus_id": CLUB_SCOPE.corpus_id, "schema_version": CLUB_SCOPE.schema_version}
 
 
+def execute_sql(database: Path, *statements: str) -> None:
+    """在临时 SQLite 库里执行几条语句并提交；不存在时新建。"""
+    with sqlite3.connect(database) as connection:
+        for statement in statements:
+            connection.execute(statement)
+    connection.close()
+
+
 def prepare_serving(tmp_path: Path) -> tuple[Path, Settings]:
     """准备一次用户端启动：临时数据目录里登记 shop 和 club 两个 SQLite 库，Active Corpus 与它们的结构一致。
 
@@ -36,10 +44,7 @@ def prepare_serving(tmp_path: Path) -> tuple[Path, Settings]:
     registry = DatabaseRegistry(settings.data_dir)
     for database_id, ddl in (("club", CLUB_DDL), ("shop", SHOP_DDL)):
         path = settings.data_dir / f"{database_id}.db"
-        with sqlite3.connect(path) as connection:
-            for statement in ddl:
-                connection.execute(statement)
-        connection.close()
+        execute_sql(path, *ddl)
         registry.register(database_id, path)
     config = tmp_path / "active_corpus.json"
     config.write_text(json.dumps({"club": CLUB, "shop": SHOP}), encoding="utf-8")
