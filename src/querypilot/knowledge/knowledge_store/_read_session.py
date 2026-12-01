@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from querypilot.knowledge.knowledge_corpus.api import CorpusManifest, Counts, ValidationReport
-from .settings import KnowledgeStorageError, KnowledgeStorageSettings
+from .settings import KnowledgeReadSettings, KnowledgeStorageError
 from .models import (
     KnowledgeScope, KnowledgeReadError, ReadLimits, ReadView, STORAGE_VERSION,
     SearchIndexProfile, SearchIndexState,
@@ -240,7 +240,7 @@ def check_search_session(session: ReadSession, *, expected_profile: SearchIndexP
 
 
 @contextmanager
-def open_read_scope(scope: KnowledgeScope, settings: KnowledgeStorageSettings,
+def open_read_scope(scope: KnowledgeScope, settings: KnowledgeReadSettings,
                     limits: ReadLimits | None = None) -> Iterator[ReadSession]:
     """输入：明确三元范围、配置和预算；返回：同一只读事务会话；退出关闭所有资源。
 

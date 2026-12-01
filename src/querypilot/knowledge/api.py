@@ -48,6 +48,7 @@ from .knowledge_embedding.api import QUERY_TASK, Embedder, EmbeddingError, Embed
 from .knowledge_store.api import (
     KnowledgeStorageError,
     KnowledgeStorageSettings,
+    KnowledgeReadSettings,
     VerificationDigests,
     ImportSummary,
     ImportVerificationSummary,
@@ -111,6 +112,7 @@ __all__ = [
     "schema_version",
     "KnowledgeStorageError",
     "KnowledgeStorageSettings",
+    "KnowledgeReadSettings",
     "VerificationDigests",
     "ImportSummary",
     "ImportVerificationSummary",

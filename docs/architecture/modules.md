@@ -27,7 +27,7 @@ src/querypilot/
 
 查询依赖生成、数据库和检索（检索得到的 Hit 在查询里组装成给模型的 Schema；查询不直接导入 knowledge）；评测调用这些正式能力。正式查询不向评测借生成器。知识快照依赖知识目录，存储依赖快照；检索从存储借用限定只读会话。runtime 不导入业务模块。
 
-tests/architecture/test_module_boundaries.py 检查方向、跨模块私有访问、显式导出泄漏和循环，也识别 evaluation 的三个子目录；同在 evaluation 内不代表可以互读内部实现。测试为检查安全细节可以访问本能力内部；生产调用走公开入口。
+tests/architecture/test_module_boundaries.py 检查方向、跨模块私有访问、显式导出泄漏和循环，也识别 evaluation 的三个子目录；同在 evaluation 内不代表可以互读内部实现。服务面另有三条：retrieval 从 knowledge 只能按名字导入读取相关的能力（读会话、Knowledge Scope、只读配置、Embedder、相关错误与类型、结构核对所需的函数，名单写在测试里），导入构建、导入、校验或管理配置会被报告；retrieval 整模块导入 knowledge 的任何写法都会被报告；HTTP 和 `query` 命令，以及它们经入口内部模块间接导入的代码，不得导入 knowledge 或 evaluation。这些是静态检查，不是进程级隔离：部署用户端时只下发 reader 连接串。测试为检查安全细节可以访问本能力内部；生产调用走公开入口。
 
 ## 查询、生成和数据库
 
@@ -90,7 +90,7 @@ with TemporaryDirectory() as temporary:
 | knowledge_corpus | verify_corpus(corpus_dir) → VerificationSummary；load_corpus(corpus_dir) → VerifiedCorpus | 每次从目录重新读取核对；普通库调用不建任务；CorpusError |
 | knowledge_store | manage_store(operation, storage_settings, *, run_context=None) → ManagementSummary | 只执行 bootstrap/migrate/check；所选操作才加载 PG 驱动 |
 | knowledge_store | import_corpus(corpus_dir, storage_settings, *, run_context=None) → ImportSummary；verify_import(...) → ImportVerificationSummary | 先重读快照；原事务锁、全字段回读、imported/reused 和未知提交语义保留；KnowledgeStorageError |
-| knowledge_store | open_read_scope(scope, storage_settings, limits=None) → 上下文 ReadSession | 一个只读一致事务；关闭后不可复用；KnowledgeReadError |
+| knowledge_store | open_read_scope(scope, read_settings, limits=None) → 上下文 ReadSession | 一个只读一致事务；关闭后不可复用；KnowledgeReadError。read_settings 是 KnowledgeReadSettings（只有 reader 连接串和读取所需的超时）；管理面的 KnowledgeStorageSettings 是它的子类，多了 admin、importer 连接串，也可以传入 |
 | knowledge_store | embed_corpus(scope, storage_settings, embedder, *, run_context=None) → EmbeddingSummary | reader 读 Chunk，事务外调用 embedder，importer 一个事务写入全部向量；已有为 exists；KnowledgeReadError/EmbeddingError/KnowledgeStorageError |
 | knowledge_embedding | Embedder（profile_id、embed_documents、embed_query）；OpenAIEmbedder(EmbeddingSettings()) | 读 QUERYPILOT_EMBEDDING_*；查询前拼任务指令（`QUERY_TASK`，重排也用这一句），文档原样；条数、维度不对或请求失败为 EmbeddingError |
 
@@ -124,7 +124,7 @@ PG 的真实事务和权限必须在专用测试库验证；替身只能证明�
 - 渲染/构建：给相同批准包和语义文件，render 返回草稿，build 返回 built 或 reused；缺少来源、引用错误或已有目标冲突报领域错误，不改旧目标。
 - 管理：manage_store("check", 存储配置) 检查当前迁移版本；缺对应账号配置或版本冲突时 KnowledgeStorageError 明确分类。bootstrap/migrate 只在显式选择时执行。
 - 导入/复验：import_corpus(合法快照, 存储配置) 首次返回 imported，再次相同输入返回 reused；verify_import 返回 verified。源被损坏时先报 source_invalid，不进入 PG；存储内容不符时拒绝，不覆盖修复。
-- 限定读取：with open_read_scope(含 corpus_id/database_id/schema_version 的 KnowledgeScope, 存储配置) as session 在同一事务核对范围；错误三元组、状态或容量会拒绝，退出后 session 不能再取数据。SQL 必须由源码构造，不能把用户问题传到语句位置。
+- 限定读取：with open_read_scope(含 corpus_id/database_id/schema_version 的 KnowledgeScope, 只读配置) as session 在同一事务核对范围；错误三元组、状态或容量会拒绝，退出后 session 不能再取数据。SQL 必须由源码构造，不能把用户问题传到语句位置。
 
 这些是所声明前置下的完整操作例子。可重复的原创资料在 tests/conftest.py 及知识契约测试中构造；调用方无需依赖它们的内部辅助函数。
 
@@ -140,7 +140,7 @@ BIRD 的 fetch/import/select/freeze/prepare 逻辑归 evaluation/datasets；命�
 
 检索评测归 `evaluation/retrieval`，按需离线运行：`prepare_retrieval_cases` 从 BIRD 题目和 Corpus 生成检索题集（`eval retrieval-cases`），`evaluate_retrieval` 按 `method`（lexical / vector / hybrid）和 `rerank`（是否重排，默认关闭）用 `workers` 个线程（默认 1）对每道题调用一次 `retrieve_knowledge`，在主线程里按 GLOSSARY「评测」的口径计分（`eval retrieval --method ... [--rerank] [--workers N]`），vector 和 hybrid 整次运行共用一个 Embedder，开启重排时整次运行共用一个 Reranker，它们会被多个线程同时使用；报告按题集顺序写进运行记录。SQL 报告不接收检索分数，SQL 的延迟计算也不为此改公式。
 
-检索本体的 `retrieval.api` 导出 `load_scope_chunks`（读出一个 Knowledge Scope 的全部 Chunk，按 chunk_key 排序当作 Hit 返回，给查询图的 knowledge 来源用；行数和字节数受读取层上限约束）、`load_table_chunks`（按表名读一个 Scope 下的表 Chunk，给 retrieval 来源补齐表级知识）、`check_schema_version`（用与构建 Corpus 相同的算法重算业务库的 Schema Version，与 Scope 不一致报 knowledge_stale，文件不可用或提取失败报 database_unavailable；业务库路径由调用方按登记取得，retrieval 不依赖 databases）、`shared_retriever`（一次批量运行共用一组 Embedder 和 Reranker 的检索函数，检索评测和 SQL 评测都用它）、`retrieve_knowledge`（限定 Knowledge Scope，按 `method` 做 BM25、向量或 RRF 混合检索；向量和混合检索可传入 Embedder，没传时按配置创建；请求开启 `rerank` 时用 Reranker 对候选重排，没传时按 `QUERYPILOT_RERANK_*` 创建；自己创建时缺配置或缺 openai SDK 报 configuration_error。`shared_retriever` 在运行开始时创建，缺配置时在第一题之前抛 ValidationError、缺 openai SDK 时抛 ImportError，不归类）和它的请求、结果、Hit、错误与 ScopeFile 类型，`build_retrieval_request`（构造检索请求，只有查询本身不合格时报 input_error，其余字段不合格仍抛 ValidationError；给检索 tool 这类直接转交外部查询的调用方用），以及 `Reranker` 接口、`RerankError`、硅基流动的 `SiliconFlowReranker` 和它的配置 `RerankSettings`；`KnowledgeScope` 也从这里导出，查询图和 SQL 评测不直接导入 knowledge。参数和 scope 文件解析位于 `entrypoints/commands/retrieval.py`，安全解析器在 `entrypoints/_arguments.py` 共用。统一检索命令还没有接进 CLI，不公开内部查询或会话辅助函数凑接口。
+检索本体的 `retrieval.api` 导出 `load_scope_chunks`（读出一个 Knowledge Scope 的全部 Chunk，按 chunk_key 排序当作 Hit 返回，给查询图的 knowledge 来源用；行数和字节数受读取层上限约束）、`load_table_chunks`（按表名读一个 Scope 下的表 Chunk，给 retrieval 来源补齐表级知识）、`check_schema_version`（用与构建 Corpus 相同的算法重算业务库的 Schema Version，与 Scope 不一致报 knowledge_stale，文件不可用或提取失败报 database_unavailable；业务库路径由调用方按登记取得，retrieval 不依赖 databases）、`shared_retriever`（一次批量运行共用一组 Embedder 和 Reranker 的检索函数，检索评测和 SQL 评测都用它）、`retrieve_knowledge`（限定 Knowledge Scope，按 `method` 做 BM25、向量或 RRF 混合检索；向量和混合检索可传入 Embedder，没传时按配置创建；请求开启 `rerank` 时用 Reranker 对候选重排，没传时按 `QUERYPILOT_RERANK_*` 创建；自己创建时缺配置或缺 openai SDK 报 configuration_error。`shared_retriever` 在运行开始时创建，缺配置时在第一题之前抛 ValidationError、缺 openai SDK 时抛 ImportError，不归类）和它的请求、结果、Hit、错误与 ScopeFile 类型，`build_retrieval_request`（构造检索请求，只有查询本身不合格时报 input_error，其余字段不合格仍抛 ValidationError；给检索 tool 这类直接转交外部查询的调用方用），以及 `Reranker` 接口、`RerankError`、硅基流动的 `SiliconFlowReranker` 和它的配置 `RerankSettings`；`KnowledgeScope` 也从这里导出，查询图和 SQL 评测不直接导入 knowledge。这些函数读知识库只依赖只读配置 `KnowledgeReadSettings`：没传时按 `QUERYPILOT_KNOWLEDGE_*` 创建，只读进 reader 连接串和超时，只给 reader 连接串就能检索（有集成测试）。参数和 scope 文件解析位于 `entrypoints/commands/retrieval.py`，安全解析器在 `entrypoints/_arguments.py` 共用。统一检索命令还没有接进 CLI，不公开内部查询或会话辅助函数凑接口。
 
 ## 一次任务的记录归谁管
 

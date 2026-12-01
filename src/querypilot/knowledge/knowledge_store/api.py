@@ -7,6 +7,7 @@ from querypilot.runtime.api import RunContext
 from querypilot.knowledge.knowledge_corpus.api import CorpusError, load_corpus
 from querypilot.knowledge.knowledge_embedding.api import Embedder
 from .settings import (
+    KnowledgeReadSettings,
     KnowledgeStorageError,
     KnowledgeStorageSettings,
     ROLE_NAMES,
@@ -200,6 +201,7 @@ def verify_import(corpus_dir: Path, settings: KnowledgeStorageSettings,
 __all__ = [
     "KnowledgeStorageError",
     "KnowledgeStorageSettings",
+    "KnowledgeReadSettings",
     "VerificationDigests",
     "ImportSummary",
     "ImportVerificationSummary",
