@@ -45,6 +45,7 @@ def build_retrieval_tool(
         Retrieval Context，后者与 retrieval 来源逐字相同。不设分数阈值。
 
         预期内的失败返回三行文本：类别、原因、能否改写查询后重试（input_error、no_match 可以，其余不要重试）：
+        当前库被启动核对停用（沿用启动时的类别 knowledge_stale 或 database_unavailable，不检索）；
         当前库没有在用语料（scope_not_configured，不检索）；检索或读表 Chunk 时检索层报的 KnowledgeRetrievalError
         （沿用类别，含查询不合格的 input_error）；没有候选（no_match）；命中的表缺表 Chunk（knowledge_state_error）。
         失败时只检索一次，不换检索方法或知识来源。
@@ -72,10 +73,11 @@ def build_retrieval_tool(
         """
         try:
             database_id = runtime.state["database_id"]
-            # 只把"这个库没有在用语料"转成失败；运行状态里缺 database_id 是调用方的编程错误，照常抛出。
+            # 启动核对停用的库：类别和原因在启动时已经归好，这里只转换。
             error = runtime.context.unavailable_databases.get(database_id)
             if error is not None:
                 return _failure(error.error_type, str(error))
+            # 只把"这个库没有在用语料"转成失败；运行状态里缺 database_id 是调用方的编程错误，照常抛出。
             scope = runtime.context.knowledge_scopes.get(database_id)
             if scope is None:
                 return _failure("scope_not_configured", "当前数据库没有配置在用的知识语料")
