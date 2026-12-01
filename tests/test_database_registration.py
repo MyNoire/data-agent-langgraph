@@ -1,4 +1,4 @@
-"""知识管理员用 CLI 登记数据库，业务用户经 HTTP 看到它；HTTP 不再提供登记。"""
+"""知识管理员用 CLI 登记数据库，业务用户经 HTTP 看到它；HTTP 没有登记接口。"""
 
 import json
 import sqlite3
@@ -78,7 +78,7 @@ def test_invalid_registrations_are_rejected_without_changing_the_registry(data_d
     assert registry.read_bytes() == before
 
 
-def test_http_no_longer_registers_databases(data_dir):
+def test_http_has_no_registration_endpoint(data_dir):
     """输入：向 HTTP 发 POST /databases，请求体是一个合法的登记。
 
     输出：接口不存在（405，同一路径只剩 GET 列库），登记表没有生成。

@@ -32,6 +32,7 @@
 | 检索评测并发 | `eval retrieval --workers N`：线程池同时检索多道题，线程里只做检索，计分和记录留在主线程，报告顺序不变；出错或中断时不再开始新题。hybrid + 重排的 88 题评测从 18.9 分钟降到 45 秒（8 个线程贡献约 8 倍，其余是服务当时更快），指标不变 | [检索评测](evaluation/retrieval-evaluation.md) |
 | 内容匹配与取值样例 | 新增内容匹配（形式可以不同、内容必须相同，[ADR 0003](adr/0003-content-match-as-primary-sql-metric.md)），与严格执行匹配并列；R5 八组离线重算，内容口径 57–63/88、非冻结 48–53/72，组间结论不变。列 Chunk 加取值样例（隐私列不取值）、8 张表加用户批准的数据约定，构建新 Corpus：BM25 前 5 拿全 64.8% → 71.6%；SQL ③⑤ 内容 64 / 63（非冻结各 +1，噪声内），R5 失败分析点名的题救回 3 道，渲染版本 `r5-schema-v3` | [SQL 评测](evaluation/sql-evaluation.md)、[检索评测](evaluation/retrieval-evaluation.md)、[知识库](knowledge/knowledge-base.md) |
 | 知识结构评测 | 列级检索加 Small-to-Big 开关（`eval graph --small-to-big`，命中的表展开成完整 Document）。非冻结内容匹配：列级 54、small-to-big 53、全量知识 54/72，打平；平均输入 token 分别为 1139、1916、3493。按事先定的规则，选 token 最少的列级检索：**定下的知识结构是列级 Chunk + hybrid + 重排、`top_k=10`、不展开**。表级检索推迟到加入大库之后 | [SQL 评测](evaluation/sql-evaluation.md) |
+| 服务边界与检索 tool | 管理面与服务面分开（[ADR 0004](adr/0004-admin-and-serving-separation.md)）：在用语料由仓库里的 `config/active_corpus.json` 指定，用户端启动时读一次并逐库核对 Schema Version，结构变了或库不可用只停用这个库；检索 tool 让模型只给查询，库和 Scope 由系统注入，固定 hybrid + 重排、`top_k=10`，失败时告诉模型类别、原因和能否改写重试；用户端只凭 reader 连接串检索，架构测试拦住用户端导入管理操作；登记数据库只在管理员 CLI。tool 还没接进查询图 | [模块](architecture/modules.md) |
 | 工程基础 | 模块边界测试，运行记录与安全事件 | [模块](architecture/modules.md)、[运行记录](architecture/observability.md) |
 
 ## 下一步
