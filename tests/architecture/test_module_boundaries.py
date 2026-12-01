@@ -37,6 +37,15 @@ ALLOWED_DEPENDENCIES = {
     "retrieval": {"knowledge", "runtime"},
     "runtime": set(),
 }
+# retrieval 从 knowledge 只能按名字导入读取相关的能力：读会话、Knowledge Scope、只读配置、Embedder、
+# 相关错误与类型、结构核对所需的函数。构建、导入、校验和带管理凭据的配置都不在里面。
+RETRIEVAL_KNOWLEDGE_IMPORTS = {
+    "CatalogError", "Embedder", "EmbeddingError", "EmbeddingSettings", "Hash", "KnowledgeReadError",
+    "KnowledgeReadSettings", "KnowledgeScope", "ObjectID", "OpenAIEmbedder", "QUERY_TASK", "ReadSession",
+    "extract_catalog", "open_read_scope", "schema_version",
+}
+# 业务用户的入口：它们和它们经入口内部模块间接导入的代码，都不得导入 knowledge 或 evaluation。
+USER_ENTRYPOINTS = ("querypilot.entrypoints.http", "querypilot.entrypoints.commands.query")
 
 
 @dataclass(frozen=True, order=True)
@@ -252,6 +261,11 @@ def scan_module_boundaries(project_root: Path) -> list[BoundaryIssue]:
                 report(reference.line, "private-import", f"{source.name} → {target}；跨能力只能导入 {public_api}")
             if target_owner not in ALLOWED_DEPENDENCIES.get(owner, set()) and not dataset_reexport:
                 report(reference.line, "dependency-direction", f"不允许 {owner} → {target_owner}")
+            if owner == "retrieval" and target_owner == "knowledge":
+                if reference.symbol is None:
+                    report(reference.line, "retrieval-module-import", f"retrieval 整模块导入 {target}，只能按名字导入")
+                elif reference.symbol not in RETRIEVAL_KNOWLEDGE_IMPORTS:
+                    report(reference.line, "retrieval-admin-import", f"retrieval 不能从 knowledge 导入 {reference.symbol}")
             target_source = modules.get(target)
             if reference.symbol is not None:
                 if reference.symbol == "*" or reference.symbol.startswith("_"):
@@ -261,6 +275,21 @@ def scan_module_boundaries(project_root: Path) -> list[BoundaryIssue]:
                 leaked = _module_leak(modules, target, reference.symbol, set())
                 if leaked and leaked.startswith("querypilot.") and not leaked.endswith(".api"):
                     report(reference.line, "module-reexport", f"{target}.{reference.symbol} 重导出内部模块 {leaked}")
+
+    for entry in USER_ENTRYPOINTS:
+        # 沿入口内部的导入往下找：用户入口借一个入口里的辅助模块导入 knowledge，也算它自己导入。
+        reached, pending = set(), [entry] if entry in modules else []
+        while pending:
+            name = pending.pop()
+            if name not in reached and capability(name) == "entrypoints":
+                reached.add(name)
+                pending.extend(module_graph[name])
+        for name in sorted(reached):
+            source = modules[name]
+            for reference in source.references:
+                if capability(reference.module).split(".")[0] in {"knowledge", "evaluation"}:
+                    issues.add(BoundaryIssue(source.path.relative_to(project_root).as_posix(), reference.line,
+                                             "user-entry-import", f"{entry} 经 {name} 导入 {reference.module}"))
 
     for component in _cyclic_components(module_graph):
         source = modules[component[0]]
@@ -573,9 +602,97 @@ def test_scan_failure_is_not_silently_accepted(tmp_path: Path) -> None:
         scan_module_boundaries(root)
 
 
+def _serving_fixture_files() -> dict[str, str]:
+    """服务面边界的合法基线：retrieval 按名字导入读取能力，管理命令和评测命令照常导入 knowledge、evaluation。"""
+    return {
+        "src/querypilot/retrieval/api.py": (
+            "from querypilot.knowledge.api import KnowledgeReadSettings, open_read_scope, schema_version\n"
+        ),
+        "src/querypilot/knowledge/__init__.py": "",
+        "src/querypilot/knowledge/api.py": (
+            "def open_read_scope(): pass\ndef schema_version(): pass\ndef import_corpus(): pass\n"
+            "def build_corpus(): pass\ndef verify_corpus(): pass\nclass KnowledgeReadSettings: pass\n"
+            "class KnowledgeStorageSettings: pass\n"
+            "__all__ = ['open_read_scope', 'schema_version', 'import_corpus', 'build_corpus', 'verify_corpus', "
+            "'KnowledgeReadSettings', 'KnowledgeStorageSettings']\n"
+        ),
+        "src/querypilot/evaluation/api.py": "def run_direct(): pass\n__all__ = ['run_direct']\n",
+        "src/querypilot/querying/api.py": "def ask(): pass\n__all__ = ['ask']\n",
+        "src/querypilot/entrypoints/http.py": "from querypilot.querying.api import ask\n",
+        "src/querypilot/entrypoints/commands/query.py": "from querypilot.querying.api import ask\n",
+        "src/querypilot/entrypoints/commands/knowledge.py": "from querypilot.knowledge.api import import_corpus\n",
+        "src/querypilot/entrypoints/commands/evaluation.py": "from querypilot.evaluation.api import run_direct\n",
+    }
+
+
+def test_serving_side_baseline_is_legal(tmp_path: Path) -> None:
+    """验证 retrieval 按名字导入读取能力、管理命令导入 knowledge、评测命令导入 evaluation 都合法。"""
+    root = _fixture_project(tmp_path, _serving_fixture_files())
+    assert scan_module_boundaries(root) == []
+
+
+@pytest.mark.parametrize("source", [
+    "from querypilot.knowledge.api import import_corpus",
+    "from querypilot.knowledge.api import build_corpus",
+    "from querypilot.knowledge.api import verify_corpus",
+    "from querypilot.knowledge.api import KnowledgeStorageSettings",
+])
+def test_retrieval_cannot_import_admin_operations_from_knowledge(tmp_path: Path, source: str) -> None:
+    """验证 retrieval 从 knowledge 导入构建、导入、校验或带管理凭据的配置时被报告。"""
+    files = _serving_fixture_files()
+    files["src/querypilot/retrieval/_search.py"] = source + "\n"
+    root = _fixture_project(tmp_path, files)
+    assert "retrieval-admin-import" in {issue.rule for issue in scan_module_boundaries(root)}
+
+
+@pytest.mark.parametrize("source", [
+    "import querypilot.knowledge.api",
+    "import querypilot.knowledge.api as knowledge",
+    "from querypilot.knowledge import api",
+    "from querypilot import knowledge",
+    "import querypilot.knowledge",
+    "def lazy():\n    import querypilot.knowledge.api as knowledge",
+])
+def test_retrieval_cannot_import_knowledge_as_a_whole_module(tmp_path: Path, source: str) -> None:
+    """验证整模块导入 knowledge 的各种写法都被报告：拿到模块就能取到管理操作，按名字的限制会被绕过。"""
+    files = _serving_fixture_files()
+    files["src/querypilot/retrieval/_search.py"] = source + "\n"
+    root = _fixture_project(tmp_path, files)
+    assert "retrieval-module-import" in {issue.rule for issue in scan_module_boundaries(root)}
+
+
+@pytest.mark.parametrize(("path", "source"), [
+    ("entrypoints/http.py", "from querypilot.knowledge.api import open_read_scope"),
+    ("entrypoints/http.py", "from querypilot.evaluation.api import run_direct"),
+    ("entrypoints/commands/query.py", "from querypilot.knowledge.api import open_read_scope"),
+    ("entrypoints/commands/query.py", "def run():\n    from querypilot.evaluation.api import run_direct"),
+])
+def test_user_entrypoints_cannot_import_knowledge_or_evaluation(tmp_path: Path, path: str, source: str) -> None:
+    """验证 HTTP 和 query 命令直接导入 knowledge 或 evaluation 时被报告。"""
+    files = _serving_fixture_files()
+    files[f"src/querypilot/{path}"] = source + "\n"
+    root = _fixture_project(tmp_path, files)
+    assert "user-entry-import" in {issue.rule for issue in scan_module_boundaries(root)}
+
+
+def test_user_entrypoints_cannot_reach_knowledge_through_an_entrypoint_helper(tmp_path: Path) -> None:
+    """验证 HTTP 经入口里的辅助模块间接导入 knowledge 时也被报告；管理命令自己导入则不报。"""
+    files = _serving_fixture_files()
+    files["src/querypilot/entrypoints/http.py"] = "from ._helpers import load\n"
+    files["src/querypilot/entrypoints/_helpers.py"] = "from querypilot.knowledge.api import import_corpus\nload = 1\n"
+    root = _fixture_project(tmp_path, files)
+    issues = [issue for issue in scan_module_boundaries(root) if issue.rule == "user-entry-import"]
+    assert [issue.path for issue in issues] == ["src/querypilot/entrypoints/_helpers.py"]
+
 
 def test_production_module_boundaries() -> None:
-    """核对实际生产源码与工具；跨能力私有调用和循环不能进入交付。"""
+    """核对实际生产源码与工具；跨能力私有调用和循环不能进入交付。
+
+    用户入口改名或搬走时先失败：否则入口那条规则什么都不查，扫描照样通过。
+    """
+    package_root = Path(__file__).resolve().parents[2] / "src"
+    for entry in USER_ENTRYPOINTS:
+        assert (package_root / (entry.replace(".", "/") + ".py")).is_file(), f"用户入口 {entry} 不存在"
     assert_production_boundaries()
 
 

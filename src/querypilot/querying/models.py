@@ -1,9 +1,9 @@
 """单图的输入、输出、状态和运行时 context。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NotRequired, TypedDict
 
-from querypilot.retrieval.api import KnowledgeScope, RetrievalHit
+from querypilot.retrieval.api import KnowledgeRetrievalError, KnowledgeScope, RetrievalHit
 
 
 class QueryInput(TypedDict):
@@ -41,7 +41,11 @@ class QueryContext:
 
     knowledge_scopes 是"database_id → Knowledge Scope"对照表，knowledge 来源按当前库查表；
     Scope 只是数据，不是授权依据。
+
+    unavailable_databases 是用户端启动时核对未通过的库 → 原因（类别为 knowledge_stale 或
+    database_unavailable）；这些库不在 knowledge_scopes 里。
     """
 
     knowledge_scopes: dict[str, KnowledgeScope]
+    unavailable_databases: dict[str, KnowledgeRetrievalError] = field(default_factory=dict)
 

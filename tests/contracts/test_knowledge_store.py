@@ -61,3 +61,28 @@ def test_read_session_fetches_incrementally_and_refuses_reuse(r2_corpus):
     session._close()
     with pytest.raises(KnowledgeReadError):
         session.fetch_one("SELECT trusted_source WHERE corpus_id=%s", ("fixed",))
+
+
+def test_read_settings_hold_only_the_reader_connection_string(monkeypatch, tmp_path):
+    """输入：环境里三个账号的连接串都有（开发机的 .env 就是这样）。
+
+    输出：只读配置只读进 reader 连接串和读取所需的超时；要 admin、importer 的连接参数时按缺少 DSN 报
+    configuration_error，不会拿到管理凭据。管理面的配置照常拿到三个。
+    """
+    from querypilot.knowledge.api import KnowledgeReadSettings
+
+    monkeypatch.chdir(tmp_path)
+    for role, user in (("ADMIN", "querypilot_admin"), ("IMPORT", "querypilot_kb_importer"),
+                       ("READ", "querypilot_kb_reader")):
+        monkeypatch.setenv(f"QUERYPILOT_KNOWLEDGE_{role}_DSN",
+                           f"postgresql://{user}:pw@127.0.0.1:9/querypilot_knowledge_test")
+
+    reader = KnowledgeReadSettings()
+
+    assert set(reader.model_dump()) == {"read_dsn", "connect_timeout_s", "lock_timeout_ms", "statement_timeout_ms"}
+    assert reader.connection_info("read")["user"] == "querypilot_kb_reader"
+    for role in ("admin", "import"):
+        with pytest.raises(KnowledgeStorageError) as caught:
+            reader.connection_info(role)
+        assert caught.value.error_type == "configuration_error"
+    assert KnowledgeStorageSettings().connection_info("admin")["user"] == "querypilot_admin"

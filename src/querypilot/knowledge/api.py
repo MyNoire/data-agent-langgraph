@@ -40,6 +40,7 @@ from .knowledge_corpus.api import (
     load_corpus,
     content_hash,
     parse_json,
+    schema_version,
 )
 
 from .knowledge_embedding.api import QUERY_TASK, Embedder, EmbeddingError, EmbeddingSettings, OpenAIEmbedder
@@ -47,6 +48,7 @@ from .knowledge_embedding.api import QUERY_TASK, Embedder, EmbeddingError, Embed
 from .knowledge_store.api import (
     KnowledgeStorageError,
     KnowledgeStorageSettings,
+    KnowledgeReadSettings,
     VerificationDigests,
     ImportSummary,
     ImportVerificationSummary,
@@ -107,8 +109,10 @@ __all__ = [
     "load_corpus",
     "content_hash",
     "parse_json",
+    "schema_version",
     "KnowledgeStorageError",
     "KnowledgeStorageSettings",
+    "KnowledgeReadSettings",
     "VerificationDigests",
     "ImportSummary",
     "ImportVerificationSummary",

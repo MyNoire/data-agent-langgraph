@@ -28,26 +28,32 @@ class KnowledgeStorageError(ValueError):
         } else 1
 
 
-class KnowledgeStorageSettings(BaseSettings):
-    """输入：环境/.env；输出：秘密 DSN 和有界超时；异常由入口安全转译。"""
+class KnowledgeReadSettings(BaseSettings):
+    """用户端的只读配置：只有 reader 连接串和读取所需的超时，从环境或 .env 读取。
+
+    打开只读会话和检索只依赖它；环境里即使有 admin、importer 连接串也不会读进来。
+    这只是类型上的限制，不是进程级隔离：部署时仍然只应下发 reader 凭据。
+    """
 
     model_config = SettingsConfigDict(env_prefix="QUERYPILOT_KNOWLEDGE_", env_file=".env", extra="ignore")
-    admin_dsn: SecretStr | None = None
-    import_dsn: SecretStr | None = None
     read_dsn: SecretStr | None = None
     connect_timeout_s: int = Field(default=5, ge=1, le=60)
     lock_timeout_ms: int = Field(default=5000, ge=100, le=60000)
     statement_timeout_ms: int = Field(default=30000, ge=1000, le=600000)
 
+    def _dsn(self, role: Role) -> SecretStr | None:
+        """这份配置里该账号的连接串；只读配置只有 reader 的，其他账号为 None。"""
+        return self.read_dsn if role == "read" else None
+
     def connection_info(self, role: Role) -> dict[str, str]:
         """读取并校验指定账号的连接参数。
 
-        参数：role 为 admin/import/read。
+        参数：role 为 admin/import/read；配置里没有该账号的连接串时按缺少 DSN 处理。
         返回：仅供连接的私有参数字典，禁止打印或序列化。
         异常：KnowledgeStorageError；原解析 cause 保留但不对外输出。
         副作用：无连接；只有知识入口才加载 psycopg optional extra。
         """
-        secret = getattr(self, role + "_dsn")
+        secret = self._dsn(role)
         if secret is None:
             raise KnowledgeStorageError("configuration_error", "缺少当前命令所需知识库 DSN")
         try:
@@ -65,6 +71,17 @@ class KnowledgeStorageSettings(BaseSettings):
         if role == "admin" and info["user"] in ROLE_NAMES.values():
             raise KnowledgeStorageError("configuration_error", "管理账号必须与运行账号分离")
         return info
+
+
+class KnowledgeStorageSettings(KnowledgeReadSettings):
+    """管理面的配置：在只读配置之外再有 admin、importer 连接串，给初始化、迁移、导入和评测用。"""
+
+    admin_dsn: SecretStr | None = None
+    import_dsn: SecretStr | None = None
+
+    def _dsn(self, role: Role) -> SecretStr | None:
+        """三个账号的连接串都在这份配置里。"""
+        return {"admin": self.admin_dsn, "import": self.import_dsn, "read": self.read_dsn}[role]
 
     def bootstrap_info(self) -> dict[Role, dict[str, str]]:
         """输入：当前配置；输出：同目标三个私有参数；异常：目标/密码错误；无连接。"""

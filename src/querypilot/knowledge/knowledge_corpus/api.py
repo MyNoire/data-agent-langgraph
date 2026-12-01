@@ -6,7 +6,7 @@ from .models import (
     CorpusModel, CorpusManifest, ValidationReport, CorpusDocument, CorpusChunk,
     CorpusRelation, Counts, Hash, ObjectID,
 )
-from .identity import canonical_json, digest, content_hash, parse_json
+from .identity import canonical_json, digest, content_hash, parse_json, schema_version
 from ._render import KnowledgeError, render_knowledge
 from ._corpus import (
     CorpusError,
@@ -95,4 +95,5 @@ __all__ = [
     "digest",
     "content_hash",
     "parse_json",
+    "schema_version",
 ]

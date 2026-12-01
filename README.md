@@ -70,7 +70,7 @@ uv run pytest tests --ignore=tests/integration -q
 
 把 `.env.example` 复制为 `.env` 再填写配置。各功能需要的准备：
 
-- **SQL 查询和 SQL 评测**：BIRD Mini-Dev 的 SQLite 库，用 `querypilot data bird ...` 准备，以及一个 OpenAI 兼容的模型服务。`eval direct --provider fixture` 不调用模型，只验证评测管线。
+- **SQL 查询和 SQL 评测**：BIRD Mini-Dev 的 SQLite 库，用 `querypilot data bird ...` 准备，以及一个 OpenAI 兼容的模型服务。自己的 SQLite 库放进数据目录后用 `querypilot data register --database-id <id> --path <文件>` 登记；登记是管理操作，HTTP 不提供。`eval direct --provider fixture` 不调用模型，只验证评测管线。
 - **知识库和检索**：PostgreSQL 18 + pg_search 0.26.4（`compose.yaml`，安装说明见 [docs/operations/pg-search.md](docs/operations/pg-search.md)），以及 `.env` 里三个角色的 DSN。
 - **集成测试**：`uv run pytest tests/integration --require-postgres`。
 
@@ -80,7 +80,7 @@ uv run pytest tests --ignore=tests/integration -q
 
 先用具体例子对齐需求，再写一份短规格并拆成工单（在 `.scratch/` 下），然后一次一个测试地做测试驱动开发，最后从"是否符合规范"和"是否符合规格"两个方向审查。术语统一记在 [GLOSSARY.md](GLOSSARY.md)，难以从代码看出的决定记成 [ADR](docs/adr/)。
 
-Agent 的核心逻辑（检索与计分规则、图的状态与节点、SQL 生成与修复等）由我和 AI 结对编写：AI 先写一个会失败的测试，我写实现让它通过；其余工程部分由 AI 按测试驱动完成，我负责审查。协作约定见 [AGENTS.md](AGENTS.md)。
+需求、方案取舍和评测口径由我决定，知识的修正和语义由我审批；代码大部分由 AI 编写，我负责审查。一部分核心逻辑由我在结对中写实现（AI 先写会失败的测试，有时先给教程）：检索主流程与 hybrid 组装、检索评测的单题计分与并发主体、上下文组装、查询图的部分节点与运行时 context。重排、检索节点、取值样例、Small-to-Big 等由 AI 实现。协作约定见 [AGENTS.md](AGENTS.md)。
 
 ## 数据与出处
 

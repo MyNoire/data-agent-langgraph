@@ -13,7 +13,7 @@ from psycopg.types.json import Jsonb
 
 from querypilot.knowledge.knowledge_corpus.api import canonical_json, digest
 from querypilot.knowledge.knowledge_corpus.api import CorpusDocument, CorpusChunk, CorpusRelation
-from .settings import KnowledgeStorageError, KnowledgeStorageSettings, ROLE_NAMES, Role
+from .settings import KnowledgeReadSettings, KnowledgeStorageError, KnowledgeStorageSettings, ROLE_NAMES, Role
 from querypilot.knowledge.knowledge_corpus.api import VerifiedCorpus
 from .models import (
     DIGEST_VERSION, STORAGE_VERSION, ManagementSummary, VerificationDigests,
@@ -50,7 +50,7 @@ def translate_error(exc: psycopg.Error, *, commit_pending: bool = False) -> Know
 
 
 @contextmanager
-def connection(settings: KnowledgeStorageSettings, role: Role) -> Iterator[psycopg.Connection]:
+def connection(settings: KnowledgeReadSettings, role: Role) -> Iterator[psycopg.Connection]:
     """建立按需连接。
 
     参数：settings 为秘密配置，role 指定账号职责。
@@ -71,7 +71,7 @@ def connection(settings: KnowledgeStorageSettings, role: Role) -> Iterator[psyco
         raise translate_error(exc) from exc
 
 
-def transaction_limits(conn: psycopg.Connection, settings: KnowledgeStorageSettings) -> None:
+def transaction_limits(conn: psycopg.Connection, settings: KnowledgeReadSettings) -> None:
     """输入：显式事务连接/配置；输出：None；设置本事务有界等待和语句时间。"""
     for name, value in (("lock_timeout", settings.lock_timeout_ms), ("statement_timeout", settings.statement_timeout_ms)):
         conn.execute("SELECT set_config(%s, %s, true)", (name, str(value)))
