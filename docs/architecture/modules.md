@@ -27,7 +27,7 @@ src/querypilot/
 
 查询依赖生成、数据库和检索（检索得到的 Hit 在查询里组装成给模型的 Schema；查询不直接导入 knowledge）；评测调用这些正式能力。正式查询不向评测借生成器。知识快照依赖知识目录，存储依赖快照；检索从存储借用限定只读会话。runtime 不导入业务模块。
 
-tests/architecture/test_module_boundaries.py 检查方向、跨模块私有访问、显式导出泄漏和循环，也识别 evaluation 的三个子目录；同在 evaluation 内不代表可以互读内部实现。服务面另有三条：retrieval 从 knowledge 只能按名字导入读取相关的能力（读会话、Knowledge Scope、只读配置、Embedder、相关错误与类型、结构核对所需的函数，名单写在测试里），导入构建、导入、校验或管理配置会被报告；retrieval 整模块导入 knowledge 的任何写法都会被报告；HTTP 和 `query` 命令，以及它们经入口内部模块间接导入的代码，不得导入 knowledge 或 evaluation。这些是静态检查，不是进程级隔离：部署用户端时只下发 reader 连接串。测试为检查安全细节可以访问本能力内部；生产调用走公开入口。
+tests/architecture/test_module_boundaries.py 检查方向、跨模块私有访问、显式导出泄漏和循环，也识别 evaluation 的三个子目录；同在 evaluation 内不代表可以互读内部实现。服务面另有三条：retrieval 从 knowledge 只能按名字导入读取相关的能力（读会话、Knowledge Scope、只读配置、Embedder、相关错误与类型、结构核对所需的函数，名单写在测试里），导入构建、导入、校验或管理配置会被报告；retrieval 用 import / from 整模块导入 knowledge 的写法都会被报告；HTTP 和 `query` 命令，以及它们经入口内部模块间接导入的代码，不得导入 knowledge 或 evaluation（`query` 经 `cli.py` 分发，cli 按命令延迟导入，不在检查范围内）。这些只检查静态 import 语句，`importlib`、`__import__` 这类动态导入查不到，也不是进程级隔离：部署用户端时只下发 reader 连接串。测试为检查安全细节可以访问本能力内部；生产调用走公开入口。
 
 ## 查询、生成和数据库
 

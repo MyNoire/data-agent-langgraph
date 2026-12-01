@@ -41,15 +41,19 @@ class KnowledgeReadSettings(BaseSettings):
     lock_timeout_ms: int = Field(default=5000, ge=100, le=60000)
     statement_timeout_ms: int = Field(default=30000, ge=1000, le=600000)
 
+    def _dsn(self, role: Role) -> SecretStr | None:
+        """这份配置里该账号的连接串；只读配置只有 reader 的，其他账号为 None。"""
+        return self.read_dsn if role == "read" else None
+
     def connection_info(self, role: Role) -> dict[str, str]:
         """读取并校验指定账号的连接参数。
 
-        参数：role 为 admin/import/read；本类型只有 read 的连接串，其他账号按缺少 DSN 处理。
+        参数：role 为 admin/import/read；配置里没有该账号的连接串时按缺少 DSN 处理。
         返回：仅供连接的私有参数字典，禁止打印或序列化。
         异常：KnowledgeStorageError；原解析 cause 保留但不对外输出。
         副作用：无连接；只有知识入口才加载 psycopg optional extra。
         """
-        secret = getattr(self, role + "_dsn", None)
+        secret = self._dsn(role)
         if secret is None:
             raise KnowledgeStorageError("configuration_error", "缺少当前命令所需知识库 DSN")
         try:
@@ -74,6 +78,10 @@ class KnowledgeStorageSettings(KnowledgeReadSettings):
 
     admin_dsn: SecretStr | None = None
     import_dsn: SecretStr | None = None
+
+    def _dsn(self, role: Role) -> SecretStr | None:
+        """三个账号的连接串都在这份配置里。"""
+        return {"admin": self.admin_dsn, "import": self.import_dsn, "read": self.read_dsn}[role]
 
     def bootstrap_info(self) -> dict[Role, dict[str, str]]:
         """输入：当前配置；输出：同目标三个私有参数；异常：目标/密码错误；无连接。"""

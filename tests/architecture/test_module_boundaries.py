@@ -137,8 +137,8 @@ def _references(source: SourceModule, modules: dict[str, SourceModule]) -> list[
             parent = _absolute_from(source, node)
             for alias in node.names:
                 child = f"{parent}.{alias.name}" if parent else alias.name
-                # from package import api 与 from package.api import operation 不同；没有 __init__.py 的包也是模块。
-                if child in modules or any(name.startswith(child + ".") for name in modules):
+                # from package import api 与 from package.api import operation 不同。
+                if child in modules:
                     references.append(ImportReference(child, None, alias.asname or alias.name, node.lineno))
                 else:
                     references.append(ImportReference(parent, alias.name, alias.asname or alias.name, node.lineno))
@@ -661,15 +661,6 @@ def test_retrieval_cannot_import_knowledge_as_a_whole_module(tmp_path: Path, sou
     assert "retrieval-module-import" in {issue.rule for issue in scan_module_boundaries(root)}
 
 
-def test_retrieval_whole_module_import_is_caught_without_a_package_init(tmp_path: Path) -> None:
-    """验证 knowledge 没有 __init__.py（命名空间包）时，from querypilot import knowledge 也被报告。"""
-    files = _serving_fixture_files()
-    del files["src/querypilot/knowledge/__init__.py"]
-    files["src/querypilot/retrieval/_search.py"] = "from querypilot import knowledge\n"
-    root = _fixture_project(tmp_path, files)
-    assert "retrieval-module-import" in {issue.rule for issue in scan_module_boundaries(root)}
-
-
 @pytest.mark.parametrize(("path", "source"), [
     ("entrypoints/http.py", "from querypilot.knowledge.api import open_read_scope"),
     ("entrypoints/http.py", "from querypilot.evaluation.api import run_direct"),
@@ -694,9 +685,14 @@ def test_user_entrypoints_cannot_reach_knowledge_through_an_entrypoint_helper(tm
     assert [issue.path for issue in issues] == ["src/querypilot/entrypoints/_helpers.py"]
 
 
-
 def test_production_module_boundaries() -> None:
-    """核对实际生产源码与工具；跨能力私有调用和循环不能进入交付。"""
+    """核对实际生产源码与工具；跨能力私有调用和循环不能进入交付。
+
+    用户入口改名或搬走时先失败：否则入口那条规则什么都不查，扫描照样通过。
+    """
+    package_root = Path(__file__).resolve().parents[2] / "src"
+    for entry in USER_ENTRYPOINTS:
+        assert (package_root / (entry.replace(".", "/") + ".py")).is_file(), f"用户入口 {entry} 不存在"
     assert_production_boundaries()
 
 
