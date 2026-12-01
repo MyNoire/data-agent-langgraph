@@ -73,6 +73,9 @@ def build_retrieval_tool(
         try:
             database_id = runtime.state["database_id"]
             # 只把"这个库没有在用语料"转成失败；运行状态里缺 database_id 是调用方的编程错误，照常抛出。
+            error = runtime.context.unavailable_databases.get(database_id)
+            if error is not None:
+                return _failure(error.error_type, str(error))
             scope = runtime.context.knowledge_scopes.get(database_id)
             if scope is None:
                 return _failure("scope_not_configured", "当前数据库没有配置在用的知识语料")

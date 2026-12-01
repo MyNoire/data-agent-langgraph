@@ -2,14 +2,16 @@
 
 from collections.abc import Callable
 from hashlib import sha256
+from pathlib import Path
+import sqlite3
 import time
 from uuid import uuid4
 
 from pydantic import ValidationError
 
 from querypilot.knowledge.api import (
-    Embedder, EmbeddingError, EmbeddingSettings, KnowledgeReadError, KnowledgeScope, KnowledgeStorageSettings,
-    OpenAIEmbedder, ReadSession, open_read_scope,
+    CatalogError, Embedder, EmbeddingError, EmbeddingSettings, KnowledgeReadError, KnowledgeScope,
+    KnowledgeStorageSettings, OpenAIEmbedder, ReadSession, extract_catalog, open_read_scope, schema_version,
 )
 
 from . import _fusion, _rerank, _search, _text
@@ -187,6 +189,28 @@ def load_table_chunks(scope: KnowledgeScope, tables: list[str],
     return {row["table_name"]: row["content"] for row in rows}
 
 
+def check_schema_version(scope: KnowledgeScope, database_path: Path) -> None:
+    """核对业务库现在的结构与 Scope 的 Schema Version 是否一致，用与构建 Corpus 相同的算法重算。
+
+    只比结构（表、列、键），不比数据：只改数据时仍一致。
+
+    参数：
+        scope：在用的 Knowledge Scope，用它的 database_id 和 schema_version。
+        database_path：业务库的 SQLite 文件，由调用方按登记取得；本函数不负责授权。
+    异常：
+        KnowledgeRetrievalError：文件不可用、提取结构失败（包括含有视图）时为 database_unavailable；
+        结构与 Scope 不一致时为 knowledge_stale。消息是固定文本，不含路径；原因在异常链里。
+    副作用：
+        以只读方式打开业务库一次，不读业务行。
+    """
+    try:
+        current = schema_version(extract_catalog(scope.database_id, database_path))
+    except (OSError, sqlite3.DatabaseError, CatalogError, ValidationError) as exc:
+        raise KnowledgeRetrievalError("database_unavailable", "业务库不可用或无法提取结构") from exc
+    if current != scope.schema_version:
+        raise KnowledgeRetrievalError("knowledge_stale", "业务库的结构与在用知识不一致，知识已过期")
+
+
 def shared_retriever(method: RetrievalMethod, rerank: bool,
                      settings: KnowledgeStorageSettings | None = None) -> Callable[[RetrievalRequest], RetrievalResult]:
     """一次批量运行共用的检索函数：按 .env 的配置调用 retrieve_knowledge，所有请求共用同一组客户端。
@@ -206,6 +230,7 @@ __all__ = [
     "shared_retriever",
     "load_scope_chunks",
     "load_table_chunks",
+    "check_schema_version",
     "RetrievalRequest",
     "build_retrieval_request",
     "RetrievalMethod",

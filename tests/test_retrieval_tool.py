@@ -5,6 +5,7 @@ ToolNode 在这里只充当调用方：tool 没有接进查询图。
 
 import json
 import re
+import sqlite3
 from typing import Annotated, TypedDict
 
 import langsmith
@@ -20,8 +21,9 @@ from langsmith.utils import get_env_var, tracing_is_enabled
 from querypilot.querying.api import QueryContext, start_serving
 from querypilot.retrieval.api import RetrievalRequest
 
-from test_graph_knowledge_source import CUSTOMERS_TABLE, ORDERS_TABLE, SHOP_SCOPE, _hit
+from test_graph_knowledge_source import CUSTOMERS_TABLE, ORDERS_TABLE, _hit
 from test_graph_retrieval_source import ORDERS_HITS, _recording_retriever, _recording_table_reader
+from test_serving_startup import CLUB_SCOPE, SHOP_SCOPE, prepare_serving
 
 ORDERS_CONTEXT = '''表 "orders"
   表用途: 记录客户下的订单及金额。
@@ -49,13 +51,8 @@ class _AgentState(TypedDict):
 
 
 def _serving(tmp_path) -> QueryContext:
-    """按用户端的方式启动：配置里 club 在前、shop 在后，所以"取第一个库"的写法拿不到 shop。"""
-    path = tmp_path / "active_corpus.json"
-    path.write_text(json.dumps({
-        "club": {"corpus_id": "c" * 64, "schema_version": "d" * 64},
-        "shop": {"corpus_id": SHOP_SCOPE.corpus_id, "schema_version": SHOP_SCOPE.schema_version},
-    }), encoding="utf-8")
-    return start_serving(path)
+    """按用户端的方式启动：shop 和 club 都已登记、结构与 Active Corpus 一致（见 prepare_serving）。"""
+    return start_serving(*prepare_serving(tmp_path))
 
 
 def _call_tool(tool, context: QueryContext, args: dict, database_id: str = "shop") -> ToolMessage:
@@ -486,3 +483,136 @@ def test_missing_configuration_or_dependency_is_reported_as_a_configuration_erro
     for secret in ("order totals", "not-a-real-key", "not-a-real-model", "127.0.0.1", "s3cret-pass",
                    "querypilot_kb_reader"):
         assert secret not in message.content
+
+
+def test_a_database_whose_structure_changed_since_its_corpus_was_built_is_stale_and_others_still_work(tmp_path):
+    """输入：shop 和 club 都已登记；启动前给 shop 的 orders 加一列，club 不动。
+
+    输出：
+    - 对 shop 调用 tool：类别 knowledge_stale、不要重试；不发起检索，也不读表 Chunk。
+    - 对 club 调用 tool：照常按 club 的 Scope 检索。
+    """
+    from querypilot.querying.api import build_retrieval_tool
+
+    path, settings = prepare_serving(tmp_path)
+    with sqlite3.connect(settings.data_dir / "shop.db") as connection:
+        connection.execute("ALTER TABLE orders ADD COLUMN discount REAL")
+    connection.close()
+    context = start_serving(path, settings)
+    requests, reads = [], []
+    tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
+                                table_chunk_reader=_recording_table_reader(reads, {"orders": ORDERS_TABLE}))
+
+    stale = _call_tool(tool, context, {"query": "order totals"}, database_id="shop")
+
+    assert stale.status != "error"
+    assert "类别: knowledge_stale" in stale.content
+    assert "不要重试" in stale.content
+    assert requests == [] and reads == []
+
+    _call_tool(tool, context, {"query": "order totals"}, database_id="club")
+
+    assert [request.scope for request in requests] == [CLUB_SCOPE]
+
+
+def test_a_database_whose_data_changed_but_not_its_structure_is_still_usable(tmp_path):
+    """输入：启动前往 shop 里插入、删除几行，不改表结构。
+
+    输出：Schema Version 只算结构，shop 照常按自己的 Scope 检索。
+    """
+    from querypilot.querying.api import build_retrieval_tool
+
+    path, settings = prepare_serving(tmp_path)
+    with sqlite3.connect(settings.data_dir / "shop.db") as connection:
+        connection.execute("INSERT INTO customers (id, name) VALUES (1, 'a'), (2, 'b')")
+        connection.execute("INSERT INTO orders (id, customer_id, total) VALUES (1, 1, 9.5)")
+        connection.execute("DELETE FROM customers WHERE id = 2")
+    connection.close()
+    requests = []
+    tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
+                                table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}))
+
+    message = _call_tool(tool, start_serving(path, settings), {"query": "order totals"})
+
+    assert ORDERS_CONTEXT in message.content
+    assert [request.scope for request in requests] == [SHOP_SCOPE]
+
+
+def _unregister_shop(data_dir):
+    registry = data_dir / "registry.json"
+    entries = json.loads(registry.read_text(encoding="utf-8"))
+    del entries["shop"]
+    registry.write_text(json.dumps(entries), encoding="utf-8")
+
+
+def _delete_shop_file(data_dir):
+    (data_dir / "shop.db").unlink()
+
+
+def _corrupt_shop_file(data_dir):
+    (data_dir / "shop.db").write_bytes(b"this is not a SQLite database" * 100)
+
+
+def _add_a_view_to_shop(data_dir):
+    with sqlite3.connect(data_dir / "shop.db") as connection:
+        connection.execute("CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100")
+    connection.close()
+
+
+@pytest.mark.parametrize("break_shop", [_unregister_shop, _delete_shop_file, _corrupt_shop_file, _add_a_view_to_shop],
+                         ids=["not-registered", "file-missing", "extraction-fails", "has-a-view"])
+def test_a_database_that_cannot_be_checked_is_unavailable_and_others_still_work(tmp_path, break_shop):
+    """输入：启动前让 shop 没法核对——未登记、文件被删、文件不是 SQLite、库里有视图；club 不动。
+
+    输出：
+    - 对 shop 调用 tool：类别 database_unavailable、不要重试；不发起检索；文本里没有业务库的路径。
+    - 对 club 调用 tool：照常按 club 的 Scope 检索。
+    """
+    from querypilot.querying.api import build_retrieval_tool
+
+    path, settings = prepare_serving(tmp_path)
+    break_shop(settings.data_dir)
+    context = start_serving(path, settings)
+    requests = []
+    tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
+                                table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}))
+
+    unavailable = _call_tool(tool, context, {"query": "order totals"}, database_id="shop")
+
+    assert unavailable.status != "error"
+    assert "类别: database_unavailable" in unavailable.content
+    assert "不要重试" in unavailable.content
+    assert "shop.db" not in unavailable.content and str(tmp_path) not in unavailable.content
+    assert requests == []
+
+    _call_tool(tool, context, {"query": "order totals"}, database_id="club")
+
+    assert [request.scope for request in requests] == [CLUB_SCOPE]
+
+
+def test_the_structure_is_checked_once_at_startup_without_writing_to_the_database(tmp_path):
+    """输入：正常启动；之后给 shop 加一列，再对 shop 调用 tool。
+
+    输出：
+    - 启动核对不改业务库：启动前后 shop 的文件逐字节相同。
+    - 核对只在启动时做：启动后才改的结构，这次运行里不会让 shop 停用，tool 照常检索。
+    """
+    from querypilot.querying.api import build_retrieval_tool
+
+    path, settings = prepare_serving(tmp_path)
+    shop_file = settings.data_dir / "shop.db"
+    before = shop_file.read_bytes()
+    context = start_serving(path, settings)
+    assert shop_file.read_bytes() == before
+
+    with sqlite3.connect(shop_file) as connection:
+        connection.execute("ALTER TABLE orders ADD COLUMN discount REAL")
+    connection.close()
+    requests = []
+    tool = build_retrieval_tool(retriever=_recording_retriever(requests, ORDERS_HITS),
+                                table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}))
+
+    message = _call_tool(tool, context, {"query": "order totals"})
+
+    assert ORDERS_CONTEXT in message.content
+    assert [request.scope for request in requests] == [SHOP_SCOPE]
