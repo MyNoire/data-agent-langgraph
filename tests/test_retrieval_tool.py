@@ -17,7 +17,7 @@ from langgraph.prebuilt import ToolNode
 from langsmith.run_helpers import get_current_run_tree
 from langsmith.utils import get_env_var, tracing_is_enabled
 
-from querypilot.querying.api import QueryContext, start_serving
+from querypilot.querying.api import QueryContext, SearchOutcome, start_serving
 from querypilot.retrieval.api import RetrievalRequest
 
 from test_graph_knowledge_source import CUSTOMERS_TABLE, ORDERS_TABLE, _hit
@@ -146,6 +146,37 @@ def test_the_model_also_gets_the_hit_tables_and_a_note_that_the_candidates_may_n
     )
 
 
+def test_the_graph_gets_the_hit_tables_as_a_structured_result(tmp_path):
+    """输入：检索命中 orders 的一列、一条关系（名次 1、2），以及 customers 的表 Chunk（名次 3）。
+
+    输出：除了给模型的文本，tool 结果还带一份给图的结构化结果：命中的表按名次先后，与文本表头一致；
+    没有失败类别，也不算可以重试。
+    """
+    from querypilot.querying.api import build_retrieval_tool
+
+    hits = [*ORDERS_HITS, _hit(3, ["table", "shop", "main", "customers"], CUSTOMERS_TABLE, "customers")]
+    tool = build_retrieval_tool(retriever=_recording_retriever([], hits),
+                                table_chunk_reader=_recording_table_reader(
+                                    [], {"orders": ORDERS_TABLE, "customers": CUSTOMERS_TABLE}))
+
+    message = _call_tool(tool, _serving(tmp_path), {"query": "order totals"})
+
+    assert message.artifact == SearchOutcome(tables=("orders", "customers"))
+    assert message.artifact.error_type is None
+    assert message.artifact.retryable is False
+
+
+@pytest.mark.parametrize("error_type,retryable", [
+    ("input_error", True), ("no_match", True),
+    ("scope_not_configured", False), ("knowledge_stale", False), ("database_unavailable", False),
+    ("embedding_error", False), ("rerank_error", False), ("connection_failed", False),
+    ("configuration_error", False), ("knowledge_state_error", False),
+])
+def test_only_input_errors_and_no_match_can_be_retried_by_rewriting_the_query(error_type, retryable):
+    """输入：各种失败类别。输出：只有 input_error、no_match 算可以改写查询后重试；给模型的文本按同一判断写建议。"""
+    assert SearchOutcome(error_type=error_type).retryable is retryable
+
+
 def test_the_tool_is_not_traced_even_when_the_environment_turns_tracing_on(tmp_path, monkeypatch):
     """输入：环境变量打开 LangSmith 追踪；不编译查询图，只做用户端启动，再经 ToolNode 调用一次 tool。
 
@@ -196,6 +227,7 @@ def test_a_query_with_no_searchable_words_tells_the_model_to_rewrite_it(tmp_path
     assert re.search(r"原因: \S", message.content)
     assert "可以改写查询后重试" in message.content
     assert "¿¡？！" not in message.content
+    assert message.artifact == SearchOutcome(error_type="input_error")
     assert reads == []
 
 
@@ -229,6 +261,7 @@ def test_a_failed_service_call_keeps_its_category_and_tells_the_model_not_to_ret
     assert "不要重试" in message.content
     assert "可以改写查询后重试" not in message.content
     assert "order totals" not in message.content
+    assert message.artifact == SearchOutcome(error_type=error_type)
     assert [(request.method, request.rerank) for request in requests] == [("hybrid", True)]
     assert reads == []
 
@@ -252,6 +285,7 @@ def test_no_candidates_tells_the_model_to_rewrite_the_query(tmp_path):
     assert "可以改写查询后重试" in message.content
     assert "命中的表: " not in message.content
     assert "mars weather" not in message.content
+    assert message.artifact == SearchOutcome(error_type="no_match")
     assert len(requests) == 1
     assert reads == []
 
@@ -271,6 +305,7 @@ def test_a_database_without_an_active_corpus_is_reported_without_retrieving(tmp_
     message = _call_tool(tool, _serving(tmp_path), {"query": "order totals"}, database_id="california_schools")
 
     assert "类别: scope_not_configured" in message.content
+    assert message.artifact == SearchOutcome(error_type="scope_not_configured")
     assert re.search(r"原因: \S", message.content)
     assert "不要重试" in message.content
     assert "可以改写查询后重试" not in message.content
@@ -293,6 +328,7 @@ def test_an_empty_or_overlong_query_tells_the_model_to_rewrite_it(tmp_path, quer
     message = _call_tool(tool, _serving(tmp_path), {"query": query})
 
     assert "类别: input_error" in message.content
+    assert message.artifact == SearchOutcome(error_type="input_error")
     assert re.search(r"原因: \S", message.content)
     assert "可以改写查询后重试" in message.content
     if query.strip():
@@ -321,6 +357,7 @@ def test_a_hit_table_without_its_table_chunk_is_reported_as_a_knowledge_state_er
 
     assert reads == [(SHOP_SCOPE, ["orders"])]
     assert "类别: knowledge_state_error" in message.content
+    assert message.artifact == SearchOutcome(error_type="knowledge_state_error")
     assert re.search(r"原因: \S", message.content)
     assert "不要重试" in message.content
     assert "命中的表: " not in message.content
@@ -344,6 +381,7 @@ def test_malformed_arguments_get_the_framework_error_and_the_tool_does_not_run(t
 
     assert message.status == "error"
     assert "类别: " not in message.content
+    assert message.artifact is None   # 框架回的传参错误没有结构化结果
     assert requests == []
     assert reads == []
 
@@ -421,6 +459,7 @@ def test_a_failure_while_reading_table_chunks_keeps_its_category_and_tells_the_m
 
     assert "类别: connection_failed" in message.content
     assert "原因: 无法连接知识库" in message.content
+    assert message.artifact == SearchOutcome(error_type="connection_failed")
     assert "不要重试" in message.content
     assert "命中的表: " not in message.content
     assert len(requests) == 1
@@ -504,6 +543,7 @@ def test_a_database_whose_structure_changed_since_its_corpus_was_built_is_stale_
 
     assert stale.status != "error"
     assert "类别: knowledge_stale" in stale.content
+    assert stale.artifact == SearchOutcome(error_type="knowledge_stale")
     assert "不要重试" in stale.content
     assert requests == [] and reads == []
 
@@ -573,6 +613,7 @@ def test_a_database_that_cannot_be_checked_is_unavailable_and_others_still_work(
 
     assert unavailable.status != "error"
     assert "类别: database_unavailable" in unavailable.content
+    assert unavailable.artifact == SearchOutcome(error_type="database_unavailable")
     assert "不要重试" in unavailable.content
     assert "shop.db" not in unavailable.content and str(tmp_path) not in unavailable.content
     assert requests == []

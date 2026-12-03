@@ -35,6 +35,27 @@ class QueryState(QueryInput):
     table_chunks: NotRequired[dict[str, str]]
 
 
+RETRYABLE_SEARCH_ERRORS = ("input_error", "no_match")
+"""模型改写查询后可能有用的检索失败类别；其余类别与查询写法无关，换词再查也是同样的结果。"""
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    """检索 tool 一次调用交给图的结构化结果；给模型看的文本另外返回，两者说的是同一件事。
+
+    tables 是成功时命中的表，按名次先后，与文本里"命中的表"相同；失败时为空。
+    error_type 是失败类别，成功时为 None。
+    """
+
+    tables: tuple[str, ...] = ()
+    error_type: str | None = None
+
+    @property
+    def retryable(self) -> bool:
+        """失败是否值得模型改写查询后重试：只有 RETRYABLE_SEARCH_ERRORS 里的类别是；成功时为 False。"""
+        return self.error_type in RETRYABLE_SEARCH_ERRORS
+
+
 @dataclass(frozen=True)
 class QueryContext:
     """每次调用时传入的运行时 context，不进图状态和输出。

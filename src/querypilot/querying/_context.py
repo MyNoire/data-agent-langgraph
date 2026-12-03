@@ -1,8 +1,11 @@
-"""Retrieval Context：把一组 Hit 按所属的表归拢，作为渲染给模型的 Schema 的输入。"""
+"""Retrieval Context：检索一次并读出命中各表的表 Chunk，再把 Hit 按所属的表归拢，作为渲染给模型的 Schema 的输入。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from querypilot.retrieval.api import RetrievalHit, hit_table
+from querypilot.retrieval.api import (
+    KnowledgeRetrievalError, KnowledgeScope, RetrievalHit, RetrievalRequest, RetrievalResult, hit_table,
+)
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,39 @@ class TableContext:
     table_chunk: str
     columns: list[RetrievalHit]
     relationships: list[RetrievalHit]
+
+
+def retrieve_hits(retriever: Callable[[RetrievalRequest], RetrievalResult], request: RetrievalRequest) -> list[RetrievalHit]:
+    """检索一次，返回 Hit（按 rank 升序）。
+
+    异常:
+        KnowledgeRetrievalError: 没有候选时为 no_match；检索层的其他失败原样抛出。
+    """
+    result = retriever(request)
+    if result.outcome == "no_match":
+        raise KnowledgeRetrievalError("no_match", "检索没有命中任何知识")
+    return result.hits
+
+
+def retrieve_with_table_chunks(
+    retriever: Callable[[RetrievalRequest], RetrievalResult],
+    table_chunk_reader: Callable[[KnowledgeScope, list[str]], dict[str, str]],
+    request: RetrievalRequest,
+) -> tuple[list[RetrievalHit], dict[str, str]]:
+    """固定检索节点和检索 tool 共用的一步：检索一次，再按请求的 Scope 读出命中各表的表 Chunk。
+
+    返回:
+        (Hit, 表名 → 表 Chunk 正文)。一张表的多个 Hit 只读一次，表按第一次出现的顺序传给读取函数。
+    异常:
+        KnowledgeRetrievalError: 没有候选（no_match）；命中的表读不到表 Chunk（knowledge_state_error，
+            读取函数按契约略过 Scope 里不存在的表，所以这里检查）；检索层和读取层的其他失败原样抛出。
+    """
+    hits = retrieve_hits(retriever, request)
+    tables = list(dict.fromkeys(hit_table(hit) for hit in hits))
+    table_chunks = table_chunk_reader(request.scope, tables)
+    if any(table not in table_chunks for table in tables):
+        raise KnowledgeRetrievalError("knowledge_state_error", "命中的表缺少表级知识，知识库状态不一致")
+    return hits, table_chunks
 
 
 def table_chunks_of(chunks: list[RetrievalHit]) -> dict[str, str]:

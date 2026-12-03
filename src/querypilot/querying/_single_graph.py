@@ -15,13 +15,15 @@ from langgraph.runtime import Runtime
 
 from querypilot.databases.api import execute_sql, format_schema, get_schema, get_table_ddl, validate_sql
 from querypilot.retrieval.api import (
-    KnowledgeRetrievalError, KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult,
-    hit_table, load_scope_chunks, load_table_chunks, retrieve_knowledge,
+    KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult, load_scope_chunks,
+    load_table_chunks, retrieve_knowledge,
 )
 from querypilot.runtime.api import Settings
 from querypilot.sql_generation.api import SqlGenerator, generate_sql
 
-from ._context import assemble_context, expand_to_documents, table_chunks_of
+from ._context import (
+    assemble_context, expand_to_documents, retrieve_hits, retrieve_with_table_chunks, table_chunks_of,
+)
 from ._render import StructureFormat, render_context
 from .models import QueryContext, QueryInput, QueryOutput, QueryState
 
@@ -154,20 +156,18 @@ def build_query_graph(
             所属的表与检索命中的表相同。Scope 本身不写入状态。
         异常:
             KeyError: 对照表里没有当前库；此时不检索、不调用模型。
-            KnowledgeRetrievalError: 没有命中（no_match），或检索失败（input_error、embedding_error、
-                rerank_error 及读取层的类别）。都让请求失败，不退回其他来源。
+            KnowledgeRetrievalError: 没有命中（no_match），命中的表缺表 Chunk（knowledge_state_error），
+                或检索失败（input_error、embedding_error、rerank_error 及读取层的类别）。都让请求失败，
+                不退回其他来源。
         """
         scope = runtime.context.knowledge_scopes[state["database_id"]]
-        result = retriever(RetrievalRequest(query=state["question"], scope=scope, method=method, rerank=rerank,
-                                            top_k=RETRIEVAL_TOP_K))
-        if result.outcome == "no_match":
-            raise KnowledgeRetrievalError("no_match", "检索没有命中任何知识")
+        request = RetrievalRequest(query=state["question"], scope=scope, method=method, rerank=rerank,
+                                   top_k=RETRIEVAL_TOP_K)
         if small_to_big:
-            hits = expand_to_documents(result.hits, knowledge_reader(scope))
+            hits = expand_to_documents(retrieve_hits(retriever, request), knowledge_reader(scope))
             return {"hits": hits, "table_chunks": table_chunks_of(hits)}
-        # 按第一次出现的顺序去重：一张表的多个 Hit 只读一次表 Chunk。
-        tables = list(dict.fromkeys(hit_table(hit) for hit in result.hits))
-        return {"hits": result.hits, "table_chunks": table_chunk_reader(scope, tables)}
+        hits, table_chunks = retrieve_with_table_chunks(retriever, table_chunk_reader, request)
+        return {"hits": hits, "table_chunks": table_chunks}
 
     def build_context(state: QueryState) -> dict[str, str]:
         """把 Hit 组装成 Retrieval Context，按编译时的结构写法渲染成给模型的 Schema。
