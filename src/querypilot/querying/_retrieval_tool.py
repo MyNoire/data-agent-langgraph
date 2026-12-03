@@ -11,9 +11,8 @@ from querypilot.retrieval.api import (
     load_table_chunks, retrieve_knowledge,
 )
 
-from ._context import assemble_context, retrieve_with_table_chunks
+from ._context import RETRIEVAL_TOP_K, assemble_context, retrieve_with_table_chunks
 from ._render import render_context
-from ._single_graph import RETRIEVAL_TOP_K
 from .models import QueryContext, SearchOutcome
 
 
@@ -33,7 +32,7 @@ def build_retrieval_tool(
 
     调用方是 ToolNode：运行状态里要有 database_id，运行时 context 是 start_serving 得到的 QueryContext。
     tool 自己不关闭 LangSmith 追踪，用户端先调用 start_serving（它会关闭追踪）再使用 tool。
-    目前没有调用方：tool 没有接进查询图，ask 也不用它。
+    agentic 来源的查询图用它（见 build_query_graph）；ask 不用它。
 
     参数:
         retriever: 检索函数，固定按 hybrid + 重排、top_k=RETRIEVAL_TOP_K、三种知识类型调用；测试可注入假实现。

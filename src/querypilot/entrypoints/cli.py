@@ -50,11 +50,11 @@ def create_parser() -> argparse.ArgumentParser:
             command.add_argument("--workers", type=_positive_int, default=1, help="同时在跑的题数，至少为 1，默认 1")
             # 取值与 querying 的 ContextSource、StructureFormat 相同（有测试比对）；这里不导入 querying，
             # 解析参数时不加载模型和图。
-            command.add_argument("--context-source", choices=("schema", "ddl", "knowledge", "retrieval"),
+            command.add_argument("--context-source", choices=("schema", "ddl", "knowledge", "retrieval", "agentic"),
                                  default="schema",
                                  help="模型收到的 Schema 来源：schema 为表名和列名（默认），ddl 为建表语句，"
                                       "knowledge 为这个库的全部知识，retrieval 为用问题检索到的知识"
-                                      "（后两种需要 --retrieval-cases）")
+                                      "（后两种需要 --retrieval-cases）；agentic 为模型自己检索，评测尚未支持")
             command.add_argument("--structure-format", choices=("columns", "ddl"), default="columns",
                                  help="knowledge / retrieval 来源里表结构的写法：columns 为字段目录、主键、外键"
                                       "（默认），ddl 为建表语句；其他来源忽略")

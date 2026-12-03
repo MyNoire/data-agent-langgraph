@@ -1,7 +1,10 @@
 """单图的输入、输出、状态和运行时 context。"""
 
 from dataclasses import dataclass, field
-from typing import Any, NotRequired, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 
 from querypilot.retrieval.api import KnowledgeRetrievalError, KnowledgeScope, RetrievalHit
 
@@ -33,6 +36,8 @@ class QueryState(QueryInput):
     table_ddl: NotRequired[dict[str, str]]
     hits: NotRequired[list[RetrievalHit]]
     table_chunks: NotRequired[dict[str, str]]
+    # agentic 来源的对话：问题、模型消息和 tool 结果，按 add_messages 追加；系统提示不存在这里。
+    messages: NotRequired[Annotated[list[AnyMessage], add_messages]]
 
 
 RETRYABLE_SEARCH_ERRORS = ("input_error", "no_match")

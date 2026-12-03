@@ -70,7 +70,7 @@ def test_graph_eval_records_match_mismatch_and_guard_failure(tmp_path, monkeypat
     output = run_dir / "private/result.json"
     events_path = run_dir / "events.jsonl"
     assert result["provider"] == "graph"
-    assert result["graph_version"] == "single-v2"
+    assert result["graph_version"] == "single-v3"
     assert result["summary"] == {
         "total": 3, "success": 1, "failure": 2, "mismatch": 1,
         "error": 1, "no_prediction": 0, "valid_sql": 2, "content_match": 1,
@@ -115,7 +115,7 @@ def test_graph_eval_records_match_mismatch_and_guard_failure(tmp_path, monkeypat
     assert main(["--artifacts-dir", str(tmp_path / "exports"), "eval", "export-public", "--input", str(output), "--output", str(public_path)]) == 0
     assert str(public_path) in capsys.readouterr().out
     public = json.loads(public_path.read_text(encoding="utf-8"))
-    assert public["graph_version"] == "single-v2"
+    assert public["graph_version"] == "single-v3"
     assert public["records"][0]["graph_run_id"] == f"{batch_id}:case:1"
     assert "model_base_url" not in public
     assert "question" not in public["records"][0]
@@ -500,7 +500,7 @@ def test_context_source_reaches_the_graph_and_is_recorded_in_the_report_and_the_
     """输入：同一份题集跑两次，一次不传 context_source，一次 context_source="ddl"。
 
     输出：ddl 那次假生成器收到的是 items 的建表语句；两份报告和运行配置分别记下 schema 和 ddl，
-    图版本都是 single-v2；公开导出也带上 Context Source。运行目录里的任何文件都不含建表语句。
+    图版本都是 single-v3；公开导出也带上 Context Source。运行目录里的任何文件都不含建表语句。
     """
     schemas = {"schema": [], "ddl": []}
 
@@ -518,7 +518,7 @@ def test_context_source_reaches_the_graph_and_is_recorded_in_the_report_and_the_
     assert schemas["ddl"] == [ITEMS_DDL]
     assert schemas["schema"] != [ITEMS_DDL]
     assert (default["context_source"], ddl["context_source"]) == ("schema", "ddl")
-    assert default["graph_version"] == ddl["graph_version"] == "single-v2"
+    assert default["graph_version"] == ddl["graph_version"] == "single-v3"
     assert _run_config(settings, default["run_id"])["context_source"] == "schema"
     assert _run_config(settings, ddl["run_id"])["context_source"] == "ddl"
     ddl_run_dir = next(path for path in settings.artifacts_dir.glob("runs/evaluation/*/*") if path.name == ddl["run_id"])
@@ -531,7 +531,7 @@ def test_cli_context_source_flag_reaches_the_graph_and_the_run_config_matches_th
     """输入：eval graph --context-source ddl；再用同样的参数直接调用 run_graph。
 
     输出：假生成器收到建表语句，打印的摘要记下 ddl；命令行写下的运行配置与直接调用 run_graph
-    写下的完全相同（同一份题集、同一份配置），图版本是 single-v2。
+    写下的完全相同（同一份题集、同一份配置），图版本是 single-v3。
     """
     from querypilot.entrypoints import cli
     from querypilot.evaluation.sql import api as evaluation_api
@@ -554,7 +554,7 @@ def test_cli_context_source_flag_reaches_the_graph_and_the_run_config_matches_th
     assert summary["context_source"] == "ddl"
     cli_config = _run_config(settings, summary["run_id"])
     assert cli_config == _run_config(settings, direct["run_id"])
-    assert cli_config["graph_version"] == "single-v2"
+    assert cli_config["graph_version"] == "single-v3"
 
 
 def test_cli_accepts_every_context_source_the_graph_knows():

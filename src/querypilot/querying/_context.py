@@ -8,6 +8,10 @@ from querypilot.retrieval.api import (
 )
 
 
+RETRIEVAL_TOP_K = 10
+"""固定检索每次取的 Hit 数，检索 tool 也用它；固定不变，写进评测报告。"""
+
+
 @dataclass(frozen=True)
 class TableContext:
     """Retrieval Context 里的一张表。

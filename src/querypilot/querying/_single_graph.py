@@ -1,7 +1,8 @@
-"""要求显式指定数据库的单条线性 Text2SQL 工作流。
+"""要求显式指定数据库的 Text2SQL 工作流。
 
-此图复用 Phase 0 的模型适配器、AST 校验器和只读执行器。走哪条路径在编译时由 context_source 选定，
-没有条件边。目前不含选库、重试、checkpoint 或长期记忆。
+此图复用 Phase 0 的模型适配器、AST 校验器和只读执行器。走哪条路径在编译时由 context_source 选定：
+schema、ddl、knowledge、retrieval 是线性的，没有条件边；agentic 里模型和检索 tool 之间有一个循环。
+目前不含选库、SQL 修复、checkpoint 或长期记忆。
 """
 
 from collections.abc import Callable
@@ -9,8 +10,11 @@ from dataclasses import asdict
 from typing import Any, Literal
 
 import langsmith
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 
 from querypilot.databases.api import execute_sql, format_schema, get_schema, get_table_ddl, validate_sql
@@ -19,25 +23,36 @@ from querypilot.retrieval.api import (
     load_table_chunks, retrieve_knowledge,
 )
 from querypilot.runtime.api import Settings
-from querypilot.sql_generation.api import SqlGenerator, generate_sql
+from querypilot.sql_generation.api import AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql
 
 from ._context import (
-    assemble_context, expand_to_documents, retrieve_hits, retrieve_with_table_chunks, table_chunks_of,
+    RETRIEVAL_TOP_K, assemble_context, expand_to_documents, retrieve_hits, retrieve_with_table_chunks,
+    table_chunks_of,
 )
 from ._render import StructureFormat, render_context
+from ._retrieval_tool import build_retrieval_tool
 from .models import QueryContext, QueryInput, QueryOutput, QueryState
 
-GRAPH_VERSION = "single-v2"
+GRAPH_VERSION = "single-v3"
 """查询图的实现版本，写进运行配置和评测报告；图的路径或节点职责变了就升版本。"""
 
-ContextSource = Literal["schema", "ddl", "knowledge", "retrieval"]
+ContextSource = Literal["schema", "ddl", "knowledge", "retrieval", "agentic"]
 """模型收到的 Schema 来源，编译图时选定；取值含义见 build_query_graph。"""
 
 KNOWLEDGE_SOURCES: tuple[ContextSource, ...] = ("knowledge", "retrieval")
 """读知识库的来源：调用图时要在运行时 context 里给出 Knowledge Scope，评测要给检索题集。"""
 
-RETRIEVAL_TOP_K = 10
-"""retrieval 来源每次检索取的 Hit 数，固定不变，写进评测报告。"""
+
+
+def route_after_agent(state: QueryState) -> Literal["tools", "take_sql"]:
+    """agentic 来源里模型回复之后去哪。
+
+    参数:
+        state: 图状态；messages 的最后一条是模型刚给出的回复（AIMessage）。
+    返回:
+        "tools"：回复里有 tool 调用，去执行检索；"take_sql"：没有 tool 调用，把回复正文当作 SQL。
+    """
+    raise NotImplementedError("由用户结对编写（工单 02）")
 
 
 def query_result_row_count(output: Any) -> int | None:
@@ -67,6 +82,7 @@ def build_query_graph(
     method: RetrievalMethod = "hybrid",
     rerank: bool = True,
     small_to_big: bool = False,
+    chat_model: BaseChatModel | None = None,
 ) -> CompiledStateGraph:
     """编译 Schema → 模型 → SQL 校验 → 只读执行的线性图。
 
@@ -76,20 +92,24 @@ def build_query_graph(
         run_context: 传给只读执行器的运行上下文；为 None 时每次执行各自开一次运行记录。
         context_source: 模型收到的 Schema 来源，编译时选定。"schema" 为每张表的表名和列名，
             "ddl" 为每张表的 CREATE TABLE 原文，"knowledge" 为这个库的全部知识经组装和渲染的文本，
-            "retrieval" 为用问题原文检索一次、只含被命中的表的文本。
+            "retrieval" 为用问题原文检索一次、只含被命中的表的文本。"agentic" 为模型自己调用检索 tool
+            （零次或多次）后交出 SQL：模型开始时只看到问题和 agent-v1 系统提示，不用 generator。
         knowledge_reader: knowledge 来源读出一个 Knowledge Scope 下全部 Chunk 的函数；默认读知识库，
             测试可注入固定结果。其他来源不调用。
         structure_format: knowledge 和 retrieval 来源里表结构的写法，见 StructureFormat；其他来源忽略。
-        retriever: retrieval 来源的检索函数，收一个 RetrievalRequest、返回 RetrievalResult；默认
+        retriever: retrieval 来源和 agentic 来源检索 tool 的检索函数，收一个 RetrievalRequest、返回 RetrievalResult；默认
             retrieve_knowledge（每次按配置新建 Embedder 和 Reranker），评测可传入共用客户端的版本。
-        table_chunk_reader: retrieval 来源按表名读表 Chunk 的函数，参数为 (Scope, 表名列表)。
+        table_chunk_reader: retrieval 来源和检索 tool 按表名读表 Chunk 的函数，参数为 (Scope, 表名列表)。
         method, rerank: retrieval 来源的检索方法和是否重排，默认 hybrid + 重排；top_k 固定为 RETRIEVAL_TOP_K。
         small_to_big: 只用于 retrieval 来源。打开时照常检索一次，选出的表不变，但每张被命中的表以完整的
             Document（表、全部列、出向的全部关系）交给模型，内容由 knowledge_reader 读出，与 knowledge 来源里
             这张表的渲染逐字相同；表的先后仍按检索名次。此时不调用 table_chunk_reader。默认关闭。
+        chat_model: agentic 来源绑定检索 tool 的聊天模型；为 None 时按 settings 构建真实模型，测试可注入
+            按脚本回复的假模型。其他来源不使用。agentic 的检索固定为 hybrid + 重排，不看 method、rerank，
+            结构写法固定为 columns。
     返回:
-        可调用的已编译 LangGraph；输入为 QueryInput，输出为 QueryOutput。knowledge 和 retrieval 来源
-        调用时要传 context=QueryContext(knowledge_scopes=...)，其他来源不需要。
+        可调用的已编译 LangGraph；输入为 QueryInput，输出为 QueryOutput。knowledge、retrieval 和 agentic
+        来源调用时要传 context=QueryContext(knowledge_scopes=...)，其他来源不需要。
     异常:
         ValueError: context_source 不是上面列出的取值，或在 retrieval 以外的来源上打开 small_to_big。
     说明:
@@ -222,6 +242,31 @@ def build_query_graph(
         result = execute_sql(state["database_id"], state["sql"], settings, run_context=run_context)
         return {"result": asdict(result)}
 
+    def start_agent(state: QueryState) -> dict[str, Any]:
+        """agentic 的第一步：得出允许的表，并用问题开始对话。表名列名只给 AST 检查用，不交给模型。
+
+        参数:
+            state: 含 database_id 和 question 的图状态。
+        返回:
+            状态增量：allowed_tables 为这个库的全部表名，messages 为只含问题的一条消息。
+        异常:
+            RegistryError: database_id 未登记或登记路径无效。
+        """
+        return {"allowed_tables": list(get_schema(state["database_id"], settings)),
+                "messages": [HumanMessage(state["question"])]}
+
+    def call_model(state: QueryState) -> dict[str, Any]:
+        """把系统提示和到目前为止的对话交给绑定了检索 tool 的模型，追加它的回复。
+
+        异常:
+            模型调用失败时向上抛出客户端异常，不重试。
+        """
+        return {"messages": [agent_model.invoke([SystemMessage(AGENT_SYSTEM_PROMPT), *state["messages"]])]}
+
+    def take_sql(state: QueryState) -> dict[str, Any]:
+        """把模型最后一条回复的正文当作候选 SQL，交给后面的 AST 检查。"""
+        return {"generated_sql": state["messages"][-1].text}
+
     # 每种来源在 generate_sql 之前的节点；之后的三个节点所有来源相同。
     prefix = {
         "schema": [("load_schema", load_columns)],
@@ -229,13 +274,22 @@ def build_query_graph(
         "knowledge": [("load_schema", load_ddl), ("load_knowledge", load_knowledge), ("build_context", build_context)],
         "retrieval": [("load_schema", load_ddl), ("retrieve", retrieve), ("build_context", build_context)],
     }
-    if context_source not in prefix:
-        raise ValueError(f"unknown context_source {context_source!r}; expected one of {sorted(prefix)}")
+    if context_source not in (*prefix, "agentic"):
+        raise ValueError(f"unknown context_source {context_source!r}; expected one of {sorted((*prefix, 'agentic'))}")
     if small_to_big and context_source != "retrieval":
         raise ValueError(f"small_to_big only applies to context_source 'retrieval', got {context_source!r}")
     builder = StateGraph(QueryState, input_schema=QueryInput, output_schema=QueryOutput, context_schema=QueryContext)
-    builder.add_sequence(prefix[context_source]
-                         + [("generate_sql", generate), ("validate_sql", validate), ("execute_sql", execute)])
+    if context_source == "agentic":
+        search_tool = build_retrieval_tool(retriever=retriever, table_chunk_reader=table_chunk_reader)
+        agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
+        builder.add_sequence([("load_schema", start_agent), ("agent", call_model)])
+        builder.add_node("tools", ToolNode([search_tool]))
+        builder.add_conditional_edges("agent", route_after_agent, ["tools", "take_sql"])
+        builder.add_edge("tools", "agent")
+        builder.add_sequence([("take_sql", take_sql), ("validate_sql", validate), ("execute_sql", execute)])
+    else:
+        builder.add_sequence(prefix[context_source]
+                             + [("generate_sql", generate), ("validate_sql", validate), ("execute_sql", execute)])
     builder.add_edge(START, "load_schema")
     builder.add_edge("execute_sql", END)
     return builder.compile(name="querypilot_single")

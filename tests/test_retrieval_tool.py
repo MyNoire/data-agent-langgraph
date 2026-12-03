@@ -1,6 +1,6 @@
 """经 ToolNode 发起一次 tool 调用，验证模型从检索 tool 拿到什么。只替换检索和表 Chunk 读取，不联网。
 
-ToolNode 在这里只充当调用方：tool 没有接进查询图。
+ToolNode 在这里直接充当调用方；agentic 查询图里的调用见 test_graph_agentic_source.py。
 """
 
 import json

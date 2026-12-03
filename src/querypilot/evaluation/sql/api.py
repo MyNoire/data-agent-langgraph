@@ -53,6 +53,9 @@ def sql_run_config(cases_path: Path, settings: Settings, provider: str, evidence
     """
     if small_to_big and context_source != "retrieval":
         raise ValueError(f"small_to_big only applies to context_source 'retrieval', got {context_source!r}")
+    # agentic 的评测接线（Scope、轨迹指标、报告）在工单 04 完成；之前开始前就拒绝，不跑出半套结果。
+    if context_source == "agentic":
+        raise ValueError("context_source 'agentic' is not supported by the evaluation yet")
     case_bytes = cases_path.read_bytes()
     if context_source in KNOWLEDGE_SOURCES:
         missing = sorted({case["db_id"] for case in json.loads(case_bytes)} - set(knowledge_scopes or {}))

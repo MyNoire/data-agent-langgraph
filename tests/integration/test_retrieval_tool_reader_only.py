@@ -1,6 +1,6 @@
 """用户端只凭 reader 连接串，经检索 tool 在专用测试库上检索成功。Embedding 和重排用假实现，不联网。
 
-ToolNode 只在测试里充当调用方：tool 没有接进查询图。
+ToolNode 在这里直接充当调用方；agentic 查询图里的调用见 test_graph_agentic_source.py。
 """
 
 from typing import Annotated, TypedDict
