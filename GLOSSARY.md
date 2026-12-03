@@ -102,8 +102,16 @@ _避免_：表级检索（那是用整张表作为 Chunk 去匹配）、父文�
 _避免_：用 schema 指代 Catalog
 
 **Context Source（上下文来源）**：
-SQL 生成所用的 Schema 取自哪里：裸表列名、全部建表语句、全量知识，或检索得到的 Retrieval Context。对比不同的 Context Source 是 SQL 评测的一部分。
+SQL 生成所用的结构信息从哪里来：裸表列名、全部建表语句、全量知识、Fixed Retrieval 得到的 Retrieval Context，或 Agentic Retrieval 中模型自己检索得到的内容。对比不同的 Context Source 是 SQL 评测的一部分。
 _避免_：模式、上下文模式
+
+**Fixed Retrieval（固定检索）**：
+系统用问题原文检索一次，把得到的 Retrieval Context 交给 SQL 生成；查什么、查几次都是固定的。
+_避免_：单独说检索（需要和 Agentic Retrieval 区分时）
+
+**Agentic Retrieval（自主检索）**：
+模型自己写检索查询、决定查几次（有上限），再根据查到的内容写 SQL。和 Fixed Retrieval 只差在"谁写查询、查几次"。
+_避免_：Agent 模式、Agentic RAG
 
 ## 评测
 

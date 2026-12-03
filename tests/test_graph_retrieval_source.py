@@ -126,6 +126,25 @@ def test_every_retrieval_failure_fails_the_request_before_the_model(tmp_path, re
     assert schemas == []
 
 
+def test_a_hit_table_without_its_table_chunk_fails_as_a_knowledge_state_error_before_the_model(tmp_path):
+    """输入：检索命中 orders 的一列和一条关系，但按 Scope 读表 Chunk 时读不到 orders（读取层按契约略过不存在的表）。
+
+    输出：请求以 KnowledgeRetrievalError（knowledge_state_error）失败，与检索 tool 的类别相同；模型没被调用。
+    """
+    schemas = []
+    graph = build_query_graph(_shop(tmp_path), context_source="retrieval",
+                              generator=_recording_generator(schemas, "SELECT total FROM orders"),
+                              retriever=_recording_retriever([], ORDERS_HITS),
+                              table_chunk_reader=lambda scope, tables: {})
+
+    with pytest.raises(KnowledgeRetrievalError) as caught:
+        graph.invoke({"database_id": "shop", "question": QUESTION},
+                     context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+    assert caught.value.error_type == "knowledge_state_error"
+    assert schemas == []
+
+
 def test_sql_may_use_a_table_the_retrieval_did_not_hit(tmp_path):
     """输入：检索只命中 orders，模型写的 SQL 查 customers。
 
