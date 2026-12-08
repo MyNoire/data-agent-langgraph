@@ -32,10 +32,10 @@
 
 使用 `querypilot eval graph --context-source agentic --cases <SQL题集> --retrieval-cases <检索题集>`。Scope 按库获取，Relevant Set 按题号匹配。自主检索固定用 `agent-v1`、hybrid、开启重排、`top_k=10` 和 `columns`，每题最多检索 5 次。`--method`、`--no-rerank` 和 `--small-to-big` 会在创建运行记录前被拒绝。报告和运行配置会保留图版本、提示词版本、检索设置、渲染版本和 Scope。
 
-- `search_count` 按返回的 `search_knowledge` 工具消息计数，并行调用逐个计入。超限整批拒绝的调用尚无工具结果。`model_calls` 包括启动后失败的模型调用。token 用量汇总各次模型回复，用量有缺失时对应项为空。
+- `search_count` 按已执行的 `search_knowledge` 调用计数，并行调用逐个计入。整批超限时该批调用不计入。并行批次意外失败时保留已收到的各次结果和异常类别。`model_calls` 包括启动后失败的模型调用。token 用量汇总各次模型回复，用量有缺失时对应项为空。
 - `tables_complete` 用各次检索命中的表的并集判断。`complete_at_search` 是第一次查齐 Relevant Set 的检索序号，从 1 开始。零次检索记为未查齐，未查齐的序号为空。
 - `retrieval_trace` 汇总检索次数分布、平均值、零检索题数及其内容匹配数、超限题数，以及首次查齐的时机及对应匹配数。查齐时机分为第一次、之后和未查齐，分别给出全局与分库统计。首次查齐后仍继续检索的题数是过度检索的近似值，后续检索仍可能补充列或关联信息。
-- 私有逐题记录 `searches` 保留每次的查询和命中的表，失败时记录类别。运行事件记录调用数与失败类别。`eval export-public` 导出计数、查齐时机与汇总，排除私有的 `searches` 字段。
+- 私有逐题记录 `searches` 保留每次的查询和命中的表，失败时记录类别。运行事件记录调用数与失败类别。`eval export-public` 导出计数、查齐时机与汇总。模型可能在 SQL 字符串里复用检索词，所以 `agentic` 的 `predicted_sql` 和 `searches` 都只进私有报告。
 
 ## 计分
 
@@ -60,7 +60,7 @@ SQL 评测的结论以内容匹配为主，两个口径总是并列报告。
 
 - 报告记录题集 sha256、模型、提示词版本（`direct-v2`）、图版本（`single-v2`，`schema` 来源的行为与 `single-v1` 相同）、Context Source、evidence 模式、执行上限、逐题结果，以及 P50/P95 耗时。
 - **token 用量**取自模型接口的返回，不另外用 tokenizer 估算：逐题记录里的 `prompt_tokens`（提示词）和 `completion_tokens`（模型输出，推理模型的推理 token 也算在内），报告的 `token_usage` 给出两项各自的题数、总数、平均数和中位数。只对有值的题统计：fixture 不调用模型，没有用量；接口没返回用量的题记为空。
-- 详细结果包含问题和预测 SQL，放在运行目录的 `private/` 下。`eval export-public` 按字段白名单导出一份可以分享的副本（包括线程数、Context Source、token 用量、两个口径的匹配结果和每题的冻结标记），但里面仍然有 `predicted_sql`，分享前要检查。
+- 详细结果包含问题和预测 SQL，放在运行目录的 `private/` 下。`eval export-public` 按字段白名单导出副本，包括线程数、Context Source、token 用量、两个口径的匹配结果和每题的冻结标记。直接生成与固定检索来源的导出可包含 `predicted_sql`，分享前要检查。
 - 对比实验要固定题目、数据库快照、模型、提示词、检索配置和评测器，并保存逐题结果。只靠 12 题，不能支撑准确率结论。
 
 ## 已有结果

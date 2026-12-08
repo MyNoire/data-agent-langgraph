@@ -15,6 +15,8 @@ from ._context import RETRIEVAL_TOP_K, assemble_context, retrieve_with_table_chu
 from ._render import render_context
 from .models import QueryContext, SearchOutcome
 
+SEARCH_KNOWLEDGE_TOOL_NAME = "search_knowledge"
+
 
 def _failure(error_type: str, reason: str) -> tuple[str, SearchOutcome]:
     """一次预期内的失败：给模型看的三行（类别、原因、能否改写查询后重试），和给图的结构化结果。"""
@@ -54,7 +56,7 @@ def build_retrieval_tool(
         否则 ToolNode 会把它当成模型传参错误回给模型。
     """
 
-    @tool(parse_docstring=True, response_format="content_and_artifact")
+    @tool(SEARCH_KNOWLEDGE_TOOL_NAME, parse_docstring=True, response_format="content_and_artifact")
     def search_knowledge(query: str, runtime: ToolRuntime[QueryContext]) -> tuple[str, SearchOutcome]:
         """Look up schema knowledge for the current database: what its tables mean, what columns store, and how tables join.
 

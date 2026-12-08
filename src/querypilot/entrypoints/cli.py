@@ -33,7 +33,16 @@ class _StoreGraphMethod(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
-        namespace.method_specified = True
+        namespace.agentic_option_override = True
+
+
+class _StoreGraphSwitch(argparse.BooleanOptionalAction):
+    """记下显式出现的检索开关，即使随后又传了相反的值。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        if option_string in ("--no-rerank", "--small-to-big"):
+            namespace.agentic_option_override = True
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -72,10 +81,10 @@ def create_parser() -> argparse.ArgumentParser:
                                  default="hybrid",
                                  help="retrieval 来源的检索方法（默认 hybrid，与查询图相同）；vector 和 hybrid "
                                       "会调用 Embedding 服务，产生费用")
-            command.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=True,
+            command.add_argument("--rerank", action=_StoreGraphSwitch, default=True,
                                  help="retrieval 来源检索后是否重排（默认开启，与查询图相同）；会调用 Reranker "
                                       "服务，产生费用")
-            command.add_argument("--small-to-big", action=argparse.BooleanOptionalAction, default=False,
+            command.add_argument("--small-to-big", action=_StoreGraphSwitch, default=False,
                                  help="retrieval 来源把命中的表展开成完整的 Document（全部列的说明和取值、出向的"
                                       "全部关系），选出的表不变（默认关闭）；其他来源上使用时在开始前报错")
         command.set_defaults(command=f"eval.{name}")
@@ -200,9 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "context_source", None) in KNOWLEDGE_SOURCES and args.retrieval_cases is None:
         parser.error(f"--context-source {args.context_source} 需要 --retrieval-cases")
-    if getattr(args, "context_source", None) == "agentic":
-        if getattr(args, "method_specified", False) or not args.rerank or args.small_to_big:
-            parser.error("--context-source agentic 不接受 --method、--no-rerank 或 --small-to-big")
+    if getattr(args, "context_source", None) == "agentic" and getattr(args, "agentic_option_override", False):
+        parser.error("--context-source agentic 不接受 --method、--no-rerank 或 --small-to-big")
     try:
         settings = get_settings()
         if hasattr(args, "artifacts_dir"):

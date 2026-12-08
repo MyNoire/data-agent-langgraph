@@ -4,20 +4,23 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
+from typing import cast
 
 from querypilot.runtime.api import publish_json, read_run_result
+from ._results import summarize_retrieval_trace
+from .models import CaseRecord
 
 TOP_LEVEL = (
     "dataset_sha256", "provider", "status", "run_id", "summary", "evidence_mode", "model",
     "model_temperature", "prompt_version", "graph_version", "count", "max_rows", "query_timeout_ms",
     "max_response_bytes", "valid_sql_rate", "execution_accuracy", "content_match_rate", "p50_latency_ms", "p95_latency_ms",
     "workers", "token_usage", "context_source", "structure_format", "schema_render_version", "knowledge_scopes",
-    "method", "rerank", "top_k", "small_to_big", "retrieval", "tables_complete", "retrieval_limit", "retrieval_trace",
+    "method", "rerank", "top_k", "small_to_big", "retrieval", "tables_complete",
 )
 RECORD = (
     "index", "question_id", "database_id", "graph_run_id", "evidence_used", "predicted_sql",
     "valid_sql", "execution_match", "content_match", "outcome", "latency_ms", "frozen", "prompt_tokens", "completion_tokens",
-    "tables_complete", "search_count", "model_calls", "complete_at_search",
+    "tables_complete",
 )
 
 
@@ -125,10 +128,34 @@ def export_public(source: Path, destination: Path) -> dict:
     """按原字段白名单导出，返回导出数据；目标已存在时拒绝覆盖。
 
     参数：source 是显式报告位置，destination 是新文件。
-    副作用：新建父目录及结果文件；可能包含 predicted_sql，调用方须审查后分享。
+    副作用：新建父目录及结果文件，直接生成与固定检索的导出可能包含 predicted_sql。
     """
     raw = read_report(source)
     public = {key: raw[key] for key in TOP_LEVEL if key in raw}
-    public["records"] = [{key: record[key] for key in RECORD if key in record} for record in raw["records"]]
+    agentic = raw.get("context_source") == "agentic"
+    fields = tuple(key for key in RECORD if key != "predicted_sql") if agentic else RECORD
+    records = [{key: record[key] for key in fields if key in record} for record in raw["records"]]
+    public["records"] = records
+    if agentic:
+        limit = raw.get("retrieval_limit")
+        if type(limit) is int and limit > 0:
+            public["retrieval_limit"] = limit
+        for original, exported in zip(raw["records"], records):
+            for key in ("search_count", "model_calls"):
+                value = original.get(key)
+                if type(value) is int and value >= 0:
+                    exported[key] = value
+            complete_at = original.get("complete_at_search")
+            if "complete_at_search" in original and (complete_at is None or type(complete_at) is int and complete_at > 0):
+                exported["complete_at_search"] = complete_at
+        # 用已筛选的逐题指标重建汇总，避免透传输入 JSON 中的私有字段。
+        if "retrieval_trace" in raw and all(
+            "search_count" in record and "complete_at_search" in record and type(record.get("database_id")) is str
+            and type(record.get("execution_match")) is bool and type(record.get("content_match")) is bool
+            for record in records
+        ):
+            summary_records = [dict(record, error_type=original.get("error_type"))
+                               for original, record in zip(raw["records"], records)]
+            public["retrieval_trace"] = summarize_retrieval_trace(cast(list[CaseRecord], summary_records))
     publish_json(destination, public)
     return public

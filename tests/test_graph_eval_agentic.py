@@ -165,7 +165,8 @@ def test_agentic_run_publishes_only_trace_counts_and_records_its_configuration(t
         assert {key: artifact[key] for key in expected_config} == expected_config
 
 
-@pytest.mark.parametrize("flags", [None, ["--method", "hybrid"], ["--no-rerank"], ["--small-to-big"]])
+@pytest.mark.parametrize("flags", [None, ["--method", "hybrid"], ["--no-rerank"], ["--small-to-big"],
+                                   ["--no-rerank", "--rerank"], ["--small-to-big", "--no-small-to-big"]])
 def test_cli_rejects_invalid_agentic_options_before_creating_a_run(tmp_path, monkeypatch, flags):
     from querypilot.entrypoints import cli
     from querypilot.evaluation.sql import api as evaluation_api
@@ -173,7 +174,7 @@ def test_cli_rejects_invalid_agentic_options_before_creating_a_run(tmp_path, mon
     cases, settings = _evaluation(tmp_path, [_case(1)])
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **options: ScriptedChatModel(AIMessage(content=SQL)))
-    monkeypatch.setattr(evaluation_api, "shared_retriever", lambda method, rerank: _retrieve)
+    monkeypatch.setattr(evaluation_api, "retrieve_knowledge", _retrieve)
     args = ["eval", "graph", "--cases", str(cases), "--context-source", "agentic"]
     if flags is not None:
         args.extend(["--retrieval-cases", str(_retrieval_cases(tmp_path, [SHOP_SCOPE])), *flags])
@@ -193,7 +194,7 @@ def test_cli_runs_agentic_with_the_retrieval_cases(tmp_path, monkeypatch, capsys
     model = ScriptedChatModel(_search(ORDER_QUERY), AIMessage(content=SQL))
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **options: model)
-    monkeypatch.setattr(evaluation_api, "shared_retriever", lambda method, rerank: _retrieve)
+    monkeypatch.setattr(evaluation_api, "retrieve_knowledge", _retrieve)
     monkeypatch.setattr(evaluation_api, "load_table_chunks", _recording_table_reader([], {"orders": ORDERS_TABLE}))
 
     assert cli.main(["eval", "graph", "--cases", str(cases), "--context-source", "agentic",
@@ -217,3 +218,88 @@ def test_agentic_run_counts_a_model_call_that_raises_before_returning_a_reply(tm
     record, = report["records"]
     assert (record["error_type"], record["model_calls"], record["search_count"]) == ("ConnectionError", 1, 0)
     assert record["prompt_tokens"] is None and record["completion_tokens"] is None
+
+
+def test_agentic_run_only_needs_embedding_configuration_for_cases_that_search(tmp_path, monkeypatch):
+    def unavailable_embedder():
+        raise ImportError("Embedding 依赖不可用")
+
+    monkeypatch.setattr("querypilot.retrieval.api.EmbeddingSettings", unavailable_embedder)
+    cases, settings = _evaluation(tmp_path, [_case(1), _case(2)])
+    model = ScriptedChatModel(AIMessage(content=SQL), _search(ORDER_QUERY))
+
+    report = run_graph(cases, settings, context_source="agentic", chat_model=model,
+                       knowledge_scopes={"shop": SHOP_SCOPE}, relevant_tables={1: ["orders"], 2: ["orders"]})
+
+    direct, failed = report["records"]
+    assert (direct["outcome"], direct["search_count"]) == ("matched", 0)
+    assert (failed["error_type"], failed["search_count"]) == ("configuration_error", 1)
+    assert failed["searches"] == [{"query": ORDER_QUERY, "error_type": "configuration_error"}]
+
+
+def test_public_agentic_report_does_not_include_search_text_repeated_in_generated_sql(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    sql = f"SELECT name, '{ORDER_QUERY}' FROM customers"
+    report = _run(cases, settings, ScriptedChatModel(_search(ORDER_QUERY), AIMessage(content=sql)), {1: ["orders"]})
+    run_dir = next(settings.artifacts_dir.glob(f"runs/evaluation/*/{report['run_id']}"))
+
+    assert report["records"][0]["predicted_sql"] == sql
+    output = tmp_path / "public.json"
+    export_public(run_dir, output)
+
+    assert ORDER_QUERY not in output.read_text(encoding="utf-8")
+
+
+def test_public_agentic_report_rebuilds_trace_summary_from_safe_fields(tmp_path):
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps({"context_source": "agentic", "retrieval_trace": {"searches": [ORDER_QUERY]},
+                                  "records": [{"database_id": "shop", "search_count": 1, "model_calls": ORDER_QUERY,
+                                               "complete_at_search": None, "content_match": True,
+                                               "execution_match": True}]}), encoding="utf-8")
+    output = tmp_path / "public.json"
+    public = export_public(source, output)
+
+    assert public["retrieval_trace"]["search_count_distribution"] == {"1": 1}
+    assert ORDER_QUERY not in output.read_text(encoding="utf-8")
+
+
+def test_agentic_run_rejects_a_scope_for_a_different_database_before_creating_a_run(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    model = ScriptedChatModel(AIMessage(content=SQL))
+    wrong_scope = SHOP_SCOPE.model_copy(update={"database_id": "annex"})
+
+    with pytest.raises(ValueError, match="does not match"):
+        _run(cases, settings, model, {1: ["orders"]}, scopes={"shop": wrong_scope})
+
+    assert not settings.artifacts_dir.exists()
+    assert model.calls == []
+
+
+def test_agentic_report_keeps_parallel_tool_results_when_one_call_raises(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+
+    def retrieve(request):
+        if request.query == CUSTOMER_QUERY:
+            raise OSError("检索意外失败")
+        return _retrieve(request)
+
+    batch = AIMessage(content="", tool_calls=[
+        {"name": "search_knowledge", "args": {"query": query}, "id": f"call-{index}"}
+        for index, query in enumerate((ORDER_QUERY, CUSTOMER_QUERY), start=1)
+    ])
+    report = _run(cases, settings, ScriptedChatModel(batch), {1: ["orders"]}, retriever=retrieve)
+
+    record, = report["records"]
+    assert (record["search_count"], record["complete_at_search"], record["error_type"]) == (2, 1, "OSError")
+    assert record["searches"] == [{"query": ORDER_QUERY, "tables": ["orders"]},
+                                  {"query": CUSTOMER_QUERY, "error_type": "OSError"}]
+
+
+def test_agentic_empty_relevant_set_is_covered_after_the_first_search(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    model = ScriptedChatModel(_search("no-match"), _search(ORDER_QUERY, "call-2"), AIMessage(content=SQL))
+
+    report = _run(cases, settings, model, {1: []})
+
+    record, = report["records"]
+    assert (record["search_count"], record["complete_at_search"]) == (2, 1)

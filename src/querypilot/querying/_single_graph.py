@@ -48,6 +48,9 @@ KNOWLEDGE_SOURCES: tuple[ContextSource, ...] = ("knowledge", "retrieval", "agent
 RETRIEVAL_CALL_LIMIT = 5
 """自主检索中一次请求允许的检索工具调用总数。"""
 
+AGENT_MODEL_NODE = "agent"
+"""自主检索图中调用模型的节点名。"""
+
 
 def route_after_agent(state: QueryState) -> Literal["tools", "take_sql", "fail_retrieval_limit"]:
     """agentic 来源里模型回复之后去哪。
@@ -335,12 +338,12 @@ def build_query_graph(
     if context_source == "agentic":
         search_tool = build_retrieval_tool(retriever=retriever, table_chunk_reader=table_chunk_reader)
         agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
-        builder.add_sequence([("load_schema", start_agent), ("agent", call_model)])
+        builder.add_sequence([("load_schema", start_agent), (AGENT_MODEL_NODE, call_model)])
         builder.add_node("tools", ToolNode([search_tool]))
         builder.add_node("fail_retrieval", fail_retrieval)
         builder.add_node("fail_retrieval_limit", fail_retrieval_limit)
-        builder.add_conditional_edges("agent", route_after_agent, ["tools", "take_sql", "fail_retrieval_limit"])
-        builder.add_conditional_edges("tools", route_after_tools, ["agent", "fail_retrieval"])
+        builder.add_conditional_edges(AGENT_MODEL_NODE, route_after_agent, ["tools", "take_sql", "fail_retrieval_limit"])
+        builder.add_conditional_edges("tools", route_after_tools, [AGENT_MODEL_NODE, "fail_retrieval"])
         builder.add_sequence([("take_sql", take_sql), ("validate_sql", validate), ("execute_sql", execute)])
     else:
         builder.add_sequence(prefix[context_source]

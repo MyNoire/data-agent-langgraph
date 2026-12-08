@@ -61,9 +61,14 @@ def sql_run_config(cases_path: Path, settings: Settings, provider: str, evidence
         raise ValueError(f"small_to_big only applies to context_source 'retrieval', got {context_source!r}")
     case_bytes = cases_path.read_bytes()
     if context_source in KNOWLEDGE_SOURCES:
-        missing = sorted({case["db_id"] for case in json.loads(case_bytes)} - set(knowledge_scopes or {}))
+        databases = {case["db_id"] for case in json.loads(case_bytes)}
+        scopes = knowledge_scopes or {}
+        missing = sorted(databases - scopes.keys())
         if missing:
             raise ValueError(f"no knowledge scope for databases {missing}")
+        mismatched = sorted(database for database in databases if scopes[database].database_id != database)
+        if mismatched:
+            raise ValueError(f"knowledge scope does not match databases {mismatched}")
     if context_source in ("retrieval", "agentic"):
         missing_cases = [case["question_id"] for case in json.loads(case_bytes)
                          if case["question_id"] not in (relevant_tables or {})]
@@ -141,8 +146,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator |
                                         small_to_big=small_to_big, relevant_tables=relevant_tables)) as context:
         method = method or "hybrid"
         if retriever is None:
-            retriever = (shared_retriever(method, rerank) if context_source in ("retrieval", "agentic")
-                         else retrieve_knowledge)
+            retriever = shared_retriever(method, rerank) if context_source == "retrieval" else retrieve_knowledge
         result = perform(cases_path, settings, generator=generator or generate_sql, chat_model=chat_model, workers=workers,
                          context_source=context_source, structure_format=structure_format,
                          knowledge_scopes=knowledge_scopes or {},

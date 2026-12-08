@@ -1,6 +1,5 @@
 """逐题运行单图的 Text2SQL 评测；与 direct-prompt baseline 分开保存。"""
 
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -10,19 +9,21 @@ import time
 from pathlib import Path
 from typing import cast
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
+from pydantic import ValidationError
 
 from querypilot.runtime.api import Settings
 from querypilot.databases.api import execute_sql
 from querypilot.sql_generation.api import AGENT_PROMPT_VERSION, PROMPT_VERSION, generate_sql, total_chat_tokens
 from ._compare import content_match, strict_execution_match
 from ._results import (
-    CaseRecord, EvalReport, build_report, finish_case_record, new_case_record,
+    CaseRecord, EvalReport, build_report, finish_case_record, new_case_record, summarize_retrieval_trace,
 )
 from querypilot.querying.api import (
-    GRAPH_VERSION, ContextSource, QueryContext, SearchOutcome, SqlGenerator, StructureFormat, build_query_graph,
-    query_result_row_count,
+    AGENT_MODEL_NODE, GRAPH_VERSION, SEARCH_KNOWLEDGE_TOOL_NAME, ContextSource, QueryContext, SearchOutcome,
+    SqlGenerator, StructureFormat, build_query_graph, query_result_row_count,
 )
 from querypilot.retrieval.api import (
     KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult, hit_table,
@@ -52,26 +53,46 @@ class _CaseRun:
     model_calls: int = 0
 
 
+class _ToolResults(BaseCallbackHandler):
+    """保留工具已返回的结果，以便工具节点因同批异常而无法写入状态时使用。"""
+
+    def __init__(self) -> None:
+        self.by_call: dict[str, ToolMessage | str] = {}
+
+    def on_tool_end(self, output, **kwargs) -> None:
+        if isinstance(output, ToolMessage) and output.name == SEARCH_KNOWLEDGE_TOOL_NAME:
+            self.by_call[output.tool_call_id] = output
+
+    def on_tool_error(self, error, *, tool_call_id=None, **kwargs) -> None:
+        if tool_call_id is not None:
+            self.by_call[tool_call_id] = "input_error" if isinstance(error, ValidationError) else type(error).__name__
+
+
+def _search_record(query: str | None, outcome: ToolMessage | str) -> SearchRecord:
+    """从工具消息的结构化结果或回调的异常类别构造私有逐次记录。"""
+    if isinstance(outcome, str):
+        return {"query": query, "error_type": outcome}
+    artifact = outcome.artifact
+    if not isinstance(artifact, SearchOutcome):
+        return {"query": query, "error_type": "input_error"}
+    if artifact.error_type is not None:
+        return {"query": query, "error_type": artifact.error_type}
+    return {"query": query, "tables": list(artifact.tables)}
+
+
 def _read_search_messages(messages: list[AnyMessage], queries: dict[str, str | None], searches: list[SearchRecord],
-                          replies: list[AIMessage]) -> None:
+                          replies: list[AIMessage], tool_results: _ToolResults) -> None:
     """按调用 ID 配对模型发出的查询和工具返回的结果，保留工具消息的顺序。"""
     for message in messages:
         if isinstance(message, AIMessage):
             replies.append(message)
             for call in message.tool_calls:
                 query = call["args"].get("query")
-                if call["id"] is not None:
+                if call["name"] == SEARCH_KNOWLEDGE_TOOL_NAME and call["id"] is not None:
                     queries[call["id"]] = query if isinstance(query, str) else None
-        elif isinstance(message, ToolMessage) and message.name == "search_knowledge":
-            search: SearchRecord = {"query": queries.pop(message.tool_call_id, None)}
-            outcome = message.artifact
-            if not isinstance(outcome, SearchOutcome):
-                search["error_type"] = "input_error"
-            elif outcome.error_type is not None:
-                search["error_type"] = outcome.error_type
-            else:
-                search["tables"] = list(outcome.tables)
-            searches.append(search)
+        elif isinstance(message, ToolMessage) and message.name == SEARCH_KNOWLEDGE_TOOL_NAME:
+            searches.append(_search_record(queries.pop(message.tool_call_id, None), message))
+            tool_results.by_call.pop(message.tool_call_id, None)
 
 
 def _run_case(graph, config, query_context: QueryContext, case: dict, settings: Settings, run_context,
@@ -81,12 +102,15 @@ def _run_case(graph, config, query_context: QueryContext, case: dict, settings: 
     database_id = case["db_id"]
     queries: dict[str, str | None] = {}
     replies: list[AIMessage] = []
+    tool_results = _ToolResults()
+    if agentic:
+        config = {**config, "callbacks": [*config["callbacks"], tool_results]}
     try:
         answer: dict[str, object] = {}
         for part in graph.stream({"database_id": database_id, "question": case["question"]}, config=config,
                                  context=query_context, stream_mode=["updates", "tasks"] if agentic else "updates",
                                  version="v2"):
-            if part["type"] == "tasks" and part["data"]["name"] == "agent" and "input" in part["data"]:
+            if part["type"] == "tasks" and part["data"]["name"] == AGENT_MODEL_NODE and "input" in part["data"]:
                 run.model_calls += 1
             if part["type"] != "updates":
                 continue
@@ -94,7 +118,7 @@ def _run_case(graph, config, query_context: QueryContext, case: dict, settings: 
                 if not isinstance(delta, dict):
                     continue
                 if run.searches is not None and "messages" in delta:
-                    _read_search_messages(delta["messages"], queries, run.searches, replies)
+                    _read_search_messages(delta["messages"], queries, run.searches, replies, tool_results)
                 if "hits" in delta:
                     run.hit_tables = {hit_table(hit) for hit in delta["hits"]}
                 if "generated_sql" in delta:
@@ -110,6 +134,11 @@ def _run_case(graph, config, query_context: QueryContext, case: dict, settings: 
         run.gold_rows = execute_sql(database_id, case["SQL"], settings, run_context=run_context).rows
     except Exception as exc:
         run.error = exc
+        if run.searches is not None:
+            for call_id, query in queries.items():
+                outcome = tool_results.by_call.get(call_id)
+                if outcome is not None:
+                    run.searches.append(_search_record(query, outcome))
     if agentic and run.token_usage is None and run.model_calls:
         # 有模型调用没有返回回复时，这一题的完整用量未知。
         run.token_usage = total_chat_tokens(replies) if len(replies) == run.model_calls else (None, None)
@@ -130,11 +159,10 @@ def _case_record(position: int, case: dict, run: _CaseRun, graph_run_id: str,
         required = set(relevant_tables or [])
         complete_at = None
         for index, search in enumerate(run.searches, start=1):
-            if "tables" in search:
-                tables.update(search["tables"])
-                if required <= tables:
-                    complete_at = index
-                    break
+            tables.update(search.get("tables", []))
+            if required <= tables:
+                complete_at = index
+                break
         record["searches"] = run.searches
         record["search_count"] = len(run.searches)
         record["model_calls"] = run.model_calls
@@ -179,39 +207,6 @@ def _tables_complete_summary(records: list[CaseRecord]) -> dict:
     return {"overall": _split(records),
             "by_database": {database: _split([r for r in records if r["database_id"] == database])
                             for database in databases}}
-
-
-def _completion_timing(records: list[CaseRecord]) -> dict:
-    """按首次拿全的时机统计题数、严格匹配数和内容匹配数。"""
-    timing = {key: {"cases": 0, "matched": 0, "content_matched": 0} for key in ("first", "later", "incomplete")}
-    for record in records:
-        at = record["complete_at_search"]
-        group = timing["incomplete" if at is None else "first" if at == 1 else "later"]
-        group["cases"] += 1
-        group["matched"] += record["execution_match"]
-        group["content_matched"] += record["content_match"]
-    return timing
-
-
-def _retrieval_trace_summary(records: list[CaseRecord]) -> dict:
-    """汇总自主检索调用数、拿全时机和过度检索近似值。"""
-    counts = Counter(record["search_count"] for record in records)
-    databases: dict[str, list[CaseRecord]] = {}
-    for record in records:
-        databases.setdefault(record["database_id"], []).append(record)
-    return {
-        "search_count_distribution": {str(count): cases for count, cases in sorted(counts.items())},
-        "mean_search_count": sum(record["search_count"] for record in records) / len(records) if records else None,
-        "zero_search": {"cases": counts[0], "content_matched": sum(
-            record["content_match"] for record in records if record["search_count"] == 0)},
-        "retrieval_limit_cases": sum(record.get("error_type") == "retrieval_limit" for record in records),
-        "potential_over_retrieval_cases": sum(
-            record["complete_at_search"] == 1 and record["search_count"] > 1 for record in records),
-        "completion_timing": {
-            "overall": _completion_timing(records),
-            "by_database": {database: _completion_timing(group) for database, group in databases.items()},
-        },
-    }
 
 
 def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator = generate_sql,
@@ -372,7 +367,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
         result["retrieval"] = retrieval_versions
         result["tables_complete"] = _tables_complete_summary(completed_records)
     elif context_source == "agentic":
-        result["retrieval_trace"] = _retrieval_trace_summary(completed_records)
+        result["retrieval_trace"] = summarize_retrieval_trace(completed_records)
     summary = result["summary"]
     progress.info("eval_finished", extra={
         "run_id": batch_run_id, "component": "evaluation", "provider": "graph",
