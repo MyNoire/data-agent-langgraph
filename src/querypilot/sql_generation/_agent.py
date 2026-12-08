@@ -9,7 +9,7 @@ from querypilot.runtime.api import Settings
 
 AGENT_PROMPT_VERSION = "agent-v1"
 
-# 初稿，待用户在工单 06 批准；批准后冻结，这一轮不再根据结果修改。
+# 工单 06 已批准此版本，本轮评测使用固定文本。
 AGENT_SYSTEM_PROMPT = (
     "You write exactly one read-only SQLite query that answers the user's question about the current database.\n"
     "You can use the search_knowledge tool to look up what the tables and columns mean and how tables join. "
