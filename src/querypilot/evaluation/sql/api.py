@@ -41,7 +41,7 @@ def _knowledge_fields(context_source: ContextSource | None, structure_format: St
 
 
 def sql_run_config(cases_path: Path, settings: Settings, provider: str, evidence_mode: str, *,
-                   workers: int | None = None, context_source: ContextSource | None = None,
+                   workers: int | None = None, repeats: int = 1, context_source: ContextSource | None = None,
                    structure_format: StructureFormat = "columns",
                    knowledge_scopes: dict[str, KnowledgeScope] | None = None,
                    method: RetrievalMethod | None = None, rerank: bool = True, small_to_big: bool = False,
@@ -49,12 +49,14 @@ def sql_run_config(cases_path: Path, settings: Settings, provider: str, evidence
     """SQL 评测写进运行配置的参数；命令行和 run_direct/run_graph 用同一份。
 
     参数：cases_path 为题集路径，settings 为运行配置，provider 和 evidence_mode 为评测模式；
-        workers 和 context_source 只有图评测传（direct 评测不传，配置里也就没有这两项）；
+        workers、repeats 和 context_source 用于图评测，repeats 默认为 1。
         读知识库的来源记录结构写法、渲染版本和 Scope。retrieval 记录检索设置，agentic 记录固定检索设置与上限。
         relevant_tables（题号 → Relevant Set 的表）用于检查各检索题的标注是否齐全。
     返回：不含题目、SQL 或完整设置的配置字典；读取题集计算摘要，I/O 错误原样传播。
     异常：Scope 或 Relevant Set 缺失，以及检索设置与来源不相容，均在建立运行记录前抛出 ValueError。
     """
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("repeats must be an integer of at least 1")
     if context_source == "agentic" and (method is not None or not rerank or small_to_big):
         raise ValueError("agentic uses fixed retrieval settings: hybrid, rerank, and no small-to-big")
     if small_to_big and context_source != "retrieval":
@@ -85,6 +87,7 @@ def sql_run_config(cases_path: Path, settings: Settings, provider: str, evidence
             "max_rows": settings.max_rows, "query_timeout_ms": settings.query_timeout_ms,
             "max_response_bytes": settings.max_response_bytes,
             **({} if workers is None else {"workers": workers}),
+            **({"repeats": repeats} if provider == "graph" else {}),
             **({} if context_source is None else {"context_source": context_source}),
             **_knowledge_fields(context_source, structure_format, knowledge_scopes, method or "hybrid", rerank, small_to_big)}
 
@@ -116,7 +119,7 @@ def run_direct(cases_path: Path, settings: Settings, *, provider: str = "model",
 
 def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator | None = None,
               chat_model: BaseChatModel | None = None,
-              workers: int = 1, context_source: ContextSource = "schema",
+              workers: int = 1, repeats: int = 1, context_source: ContextSource = "schema",
               structure_format: StructureFormat = "columns",
               knowledge_scopes: dict[str, KnowledgeScope] | None = None,
               knowledge_reader: Callable[[KnowledgeScope], list[RetrievalHit]] | None = None,
@@ -127,7 +130,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator |
               run_context=None) -> EvalReport:
     """完整运行单图评测并保存私有报告。
 
-    参数：题集、配置、固定或真实生成器、同时在跑的题数 workers（默认 1）、编译查询图用的
+    参数：题集、配置、固定或真实生成器、同时在跑的题数 workers（默认 1）、重复遍数 repeats（默认 1）、编译查询图用的
         context_source（默认 schema）和 structure_format（默认 columns），需要读知识库的来源接收 Scope 对照表。
         retrieval 可设置方法、重排和 Small-to-Big。agentic 使用固定的 hybrid、重排和 columns，测试可注入 chat_model。
         两个检索来源都接收题号到 Relevant Set 的表的映射，可注入检索函数和表 Chunk 读取函数。
@@ -140,14 +143,15 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator |
 
     owned = run_context is None
     with task_run("evaluation", settings, run_context=run_context, command="graph", private=True,
-                  config=sql_run_config(cases_path, settings, "graph", "none", workers=workers,
+                  config=sql_run_config(cases_path, settings, "graph", "none", workers=workers, repeats=repeats,
                                         context_source=context_source, structure_format=structure_format,
                                         knowledge_scopes=knowledge_scopes, method=method, rerank=rerank,
                                         small_to_big=small_to_big, relevant_tables=relevant_tables)) as context:
         method = method or "hybrid"
         if retriever is None:
             retriever = shared_retriever(method, rerank) if context_source == "retrieval" else retrieve_knowledge
-        result = perform(cases_path, settings, generator=generator or generate_sql, chat_model=chat_model, workers=workers,
+        result = perform(cases_path, settings, generator=generator or generate_sql, chat_model=chat_model,
+                         workers=workers, repeats=repeats,
                          context_source=context_source, structure_format=structure_format,
                          knowledge_scopes=knowledge_scopes or {},
                          knowledge_reader=knowledge_reader or load_scope_chunks, method=method, rerank=rerank,

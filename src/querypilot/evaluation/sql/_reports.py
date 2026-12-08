@@ -78,6 +78,12 @@ def _validate_run_report(raw: dict) -> None:
         raise ValueError("missing evaluation graph version")
 
     records = raw["records"]
+    repeats = raw.get("repeats", 1)
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("invalid evaluation repeat count")
+    questions_per_repeat, remainder = divmod(len(records), repeats)
+    if remainder:
+        raise ValueError("inconsistent evaluation repeat count")
     for index, record in enumerate(records):
         text_fields = ("database_id", "question", "outcome")
         flags = ("evidence_used", "valid_sql", "execution_match")
@@ -89,6 +95,8 @@ def _validate_run_report(raw: dict) -> None:
             raise ValueError("invalid evaluation question identifier")
         if type(record.get("index")) is not int or record["index"] != index or not _number(record.get("latency_ms")):
             raise ValueError("invalid evaluation case index or latency")
+        if repeats > 1 and (type(record.get("repeat")) is not int or record["repeat"] != index // questions_per_repeat + 1):
+            raise ValueError("invalid evaluation case repeat")
         if any(key in record and type(record[key]) is not str for key in ("predicted_sql", "error", "error_type", "graph_run_id")):
             raise ValueError("invalid evaluation optional case text")
         if "row_count" in record and (type(record["row_count"]) is not int or record["row_count"] < 0):
@@ -136,6 +144,13 @@ def export_public(source: Path, destination: Path) -> dict:
     fields = tuple(key for key in RECORD if key != "predicted_sql") if agentic else RECORD
     records = [{key: record[key] for key in fields if key in record} for record in raw["records"]]
     public["records"] = records
+    repeats = raw.get("repeats")
+    if type(repeats) is int and repeats >= 1:
+        public["repeats"] = repeats
+    for original, exported in zip(raw["records"], records):
+        repeat = original.get("repeat")
+        if type(repeat) is int and repeat >= 1:
+            exported["repeat"] = repeat
     if agentic:
         limit = raw.get("retrieval_limit")
         if type(limit) is int and limit > 0:

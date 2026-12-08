@@ -26,7 +26,7 @@ PROGRESS_FIELDS = (
     "component", "node", "status", "question_id", "case_index", "completed_cases", "total_cases",
     "success_count", "failure_count", "eta_seconds", "provider", "evidence_mode", "operation",
     "operation_outcome", "artifact_outcome", "request_id", "database_id", "elapsed_ms", "row_count", "error_type",
-    "search_count", "model_calls",
+    "search_count", "model_calls", "repeat",
 )
 
 
@@ -50,6 +50,8 @@ class JsonFormatter(logging.Formatter):
         for field in PROGRESS_FIELDS:
             value = getattr(record, field, None)
             if field in ("search_count", "model_calls") and (type(value) is not int or value < 0):
+                continue
+            if field == "repeat" and (type(value) is not int or value < 1):
                 continue
             if value is None or isinstance(value, (str, int, float, bool)):
                 if field == "error_type" and value is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,95}", str(value)):

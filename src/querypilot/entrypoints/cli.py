@@ -65,6 +65,7 @@ def create_parser() -> argparse.ArgumentParser:
             command.add_argument("--evidence-mode", choices=("none", "oracle"), default="none")
         else:
             command.add_argument("--workers", type=_positive_int, default=1, help="同时在跑的题数，至少为 1，默认 1")
+            command.add_argument("--repeats", type=_positive_int, default=1, help="同一次运行里完整跑题集的遍数，默认 1")
             # 取值与 querying 的 ContextSource、StructureFormat 相同（有测试比对）；这里不导入 querying，
             # 解析参数时不加载模型和图。
             command.add_argument("--context-source", choices=("schema", "ddl", "knowledge", "retrieval", "agentic"),

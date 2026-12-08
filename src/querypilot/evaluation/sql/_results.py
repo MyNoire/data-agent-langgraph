@@ -130,6 +130,42 @@ def summarize_retrieval_trace(records: list[CaseRecord]) -> dict:
     }
 
 
+def summarize_repeats(records: list[CaseRecord], repeats: int) -> dict:
+    """按遍次统计两种匹配，并按题集位置计算非冻结题的 pass^k。"""
+    questions_per_repeat = len(records) // repeats
+    rounds = [records[i * questions_per_repeat:(i + 1) * questions_per_repeat] for i in range(repeats)]
+    metrics: tuple[tuple[str, Literal["execution_match", "content_match"]], ...] = (
+        ("strict_matched", "execution_match"), ("content_matched", "content_match"),
+    )
+    splits = (("non_frozen", False), ("frozen", True))
+    counts_by_repeat: list[dict[str, dict[str, int]]] = []
+    for round_records in rounds:
+        counts = {}
+        for split, frozen in splits:
+            group = [record for record in round_records if (record.get("frozen") is True) == frozen]
+            counts[split] = {"cases": len(group), **{
+                name: sum(record["outcome"] != "error" and record[key] for record in group)
+                for name, key in metrics}}
+        counts_by_repeat.append(counts)
+
+    mean_and_range: dict[str, dict[str, dict[str, float | int]]] = {}
+    for split, _ in splits:
+        mean_and_range[split] = {}
+        for name, _ in metrics:
+            values = [round_counts[split][name] for round_counts in counts_by_repeat]
+            mean_and_range[split][name] = {"mean": statistics.fmean(values), "min": min(values), "max": max(values)}
+
+    non_frozen = [attempts for attempts in zip(*rounds, strict=True) if attempts[0].get("frozen") is not True]
+    pass_k = {"cases": len(non_frozen), **{
+        name: sum(all(record["outcome"] != "error" and record[key] for record in attempts) for attempts in non_frozen)
+        for name, key in metrics}}
+    return {
+        "by_repeat": [{"repeat": number, **counts} for number, counts in enumerate(counts_by_repeat, start=1)],
+        "mean_and_range": mean_and_range,
+        "pass_k": pass_k,
+    }
+
+
 def build_report(*, cases_path: Path, case_bytes: bytes, settings: Settings,
                  provider: EvalProvider, run_id: str, records: list[CaseRecord],
                  evidence_mode: str | None, prompt_version: str | None,
