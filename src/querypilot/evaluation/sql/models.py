@@ -7,6 +7,14 @@ CaseOutcome = Literal["matched", "mismatched", "error"]
 RunStatus = Literal["completed", "model_unavailable", "no_predictions"]
 
 
+class SearchRecord(TypedDict):
+    """一次自主检索的私有记录。"""
+
+    query: str | None
+    tables: NotRequired[list[str]]
+    error_type: NotRequired[str]
+
+
 class CaseRecord(TypedDict):
     """一题的原始评测记录；SQL、问题和错误详情只写入非公开结果。"""
 
@@ -29,6 +37,10 @@ class CaseRecord(TypedDict):
     prompt_tokens: NotRequired[int | None]
     completion_tokens: NotRequired[int | None]
     tables_complete: NotRequired[bool]
+    search_count: NotRequired[int]
+    model_calls: NotRequired[int]
+    complete_at_search: NotRequired[int | None]
+    searches: NotRequired[list[SearchRecord]]
 
 
 class EvalSummary(TypedDict):
@@ -81,4 +93,6 @@ class EvalReport(TypedDict):
     small_to_big: NotRequired[bool]
     retrieval: NotRequired[list[dict[str, str | None]]]
     tables_complete: NotRequired[dict[str, dict]]
+    retrieval_trace: NotRequired[dict]
+    retrieval_limit: NotRequired[int]
 

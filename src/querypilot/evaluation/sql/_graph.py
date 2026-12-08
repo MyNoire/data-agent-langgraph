@@ -1,5 +1,6 @@
 """逐题运行单图的 Text2SQL 评测；与 direct-prompt baseline 分开保存。"""
 
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -7,62 +8,98 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import cast
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 
 from querypilot.runtime.api import Settings
 from querypilot.databases.api import execute_sql
-from querypilot.sql_generation.api import PROMPT_VERSION, generate_sql
+from querypilot.sql_generation.api import AGENT_PROMPT_VERSION, PROMPT_VERSION, generate_sql, total_chat_tokens
 from ._compare import content_match, strict_execution_match
 from ._results import (
     CaseRecord, EvalReport, build_report, finish_case_record, new_case_record,
 )
 from querypilot.querying.api import (
-    GRAPH_VERSION, ContextSource, QueryContext, SqlGenerator, StructureFormat, build_query_graph,
+    GRAPH_VERSION, ContextSource, QueryContext, SearchOutcome, SqlGenerator, StructureFormat, build_query_graph,
     query_result_row_count,
 )
 from querypilot.retrieval.api import (
     KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult, hit_table,
     load_scope_chunks, load_table_chunks, retrieve_knowledge,
 )
+from .models import SearchRecord
 
 
 @dataclass
 class _CaseRun:
     """一道题在工作线程里跑出来的原始结果，交给主线程比对和记录。
 
-    token_usage 是生成这一步报告的两项用量（没走到生成时为 None）；result 是图的执行结果，
-    gold_rows 是金标准 SQL 的结果行；题内出错时 error 是那个异常，
-    出错之前已经拿到的部分照常保留。started 和 finished 是这道题在工作线程里的起止时刻。
-    hit_tables 是 retrieval 来源下 Hit 所属的表（没走到检索或检索失败时为 None），只留表名不留 Hit。
+    token_usage 是模型调用的两项用量。result 和 gold_rows 分别是图的执行结果和金标准结果行。
+    题内出错时保留异常以及出错之前已经拿到的数据。started 和 finished 是工作线程里的起止时刻。
+    hit_tables 是固定检索命中的表。自主检索另保存私有轨迹 searches 和模型调用次数。
     """
 
     started: float
     finished: float = 0.0
     predicted_sql: str | None = None
-    token_usage: dict | None = None
+    token_usage: tuple[int | None, int | None] | None = None
     result: dict | None = None
     gold_rows: list | None = None
     error: Exception | None = None
     hit_tables: set[str] | None = None
+    searches: list[SearchRecord] | None = None
+    model_calls: int = 0
 
 
-def _run_case(graph, config, query_context: QueryContext, case: dict, settings: Settings, run_context) -> _CaseRun:
+def _read_search_messages(messages: list[AnyMessage], queries: dict[str, str | None], searches: list[SearchRecord],
+                          replies: list[AIMessage]) -> None:
+    """按调用 ID 配对模型发出的查询和工具返回的结果，保留工具消息的顺序。"""
+    for message in messages:
+        if isinstance(message, AIMessage):
+            replies.append(message)
+            for call in message.tool_calls:
+                query = call["args"].get("query")
+                if call["id"] is not None:
+                    queries[call["id"]] = query if isinstance(query, str) else None
+        elif isinstance(message, ToolMessage) and message.name == "search_knowledge":
+            search: SearchRecord = {"query": queries.pop(message.tool_call_id, None)}
+            outcome = message.artifact
+            if not isinstance(outcome, SearchOutcome):
+                search["error_type"] = "input_error"
+            elif outcome.error_type is not None:
+                search["error_type"] = outcome.error_type
+            else:
+                search["tables"] = list(outcome.tables)
+            searches.append(search)
+
+
+def _run_case(graph, config, query_context: QueryContext, case: dict, settings: Settings, run_context,
+              *, agentic: bool) -> _CaseRun:
     """在工作线程里跑一道题：先走查询图，再执行金标准 SQL。题内的错误记在返回值里，不抛出。"""
-    run = _CaseRun(started=time.monotonic())
+    run = _CaseRun(started=time.monotonic(), searches=[] if agentic else None)
     database_id = case["db_id"]
+    queries: dict[str, str | None] = {}
+    replies: list[AIMessage] = []
     try:
         answer: dict[str, object] = {}
-        for part in graph.stream({"database_id": database_id, "question": case["question"]},
-                                 config=config, context=query_context, stream_mode="updates", version="v2"):
+        for part in graph.stream({"database_id": database_id, "question": case["question"]}, config=config,
+                                 context=query_context, stream_mode=["updates", "tasks"] if agentic else "updates",
+                                 version="v2"):
+            if part["type"] == "tasks" and part["data"]["name"] == "agent" and "input" in part["data"]:
+                run.model_calls += 1
             if part["type"] != "updates":
                 continue
             for delta in part["data"].values():
                 if not isinstance(delta, dict):
                     continue
+                if run.searches is not None and "messages" in delta:
+                    _read_search_messages(delta["messages"], queries, run.searches, replies)
                 if "hits" in delta:
                     run.hit_tables = {hit_table(hit) for hit in delta["hits"]}
                 if "generated_sql" in delta:
                     run.predicted_sql = delta["generated_sql"]
-                    run.token_usage = {key: delta[key] for key in ("prompt_tokens", "completion_tokens")}
+                    run.token_usage = (delta["prompt_tokens"], delta["completion_tokens"])
                 if "sql" in delta:
                     answer["sql"] = delta["sql"]
                 if "result" in delta:
@@ -73,6 +110,9 @@ def _run_case(graph, config, query_context: QueryContext, case: dict, settings: 
         run.gold_rows = execute_sql(database_id, case["SQL"], settings, run_context=run_context).rows
     except Exception as exc:
         run.error = exc
+    if agentic and run.token_usage is None and run.model_calls:
+        # 有模型调用没有返回回复时，这一题的完整用量未知。
+        run.token_usage = total_chat_tokens(replies) if len(replies) == run.model_calls else (None, None)
     run.finished = time.monotonic()
     return run
 
@@ -82,15 +122,30 @@ def _case_record(position: int, case: dict, run: _CaseRun, graph_run_id: str,
     """把一道题跑出来的原始结果比对、定类，写成逐题记录；在主线程里调用。
 
     图执行成功就算有效 SQL；之后金标准 SQL 出错的题仍记为 error，但保留已经拿到的预测、行数和用量。
-    relevant_tables 不为 None 时（retrieval 来源）另记 tables_complete：Relevant Set 的表是否都在 Hit 所属的
-    表里；检索失败的题没有 Hit，记为 False。
+    固定检索按一次命中的表判断是否拿全。自主检索按逐次检索命中的并集判断，并记录首次拿全的时机。
     """
     record = new_case_record(position, case, evidence_used=False, graph_run_id=graph_run_id)
-    if relevant_tables is not None:
+    if run.searches is not None:
+        tables: set[str] = set()
+        required = set(relevant_tables or [])
+        complete_at = None
+        for index, search in enumerate(run.searches, start=1):
+            if "tables" in search:
+                tables.update(search["tables"])
+                if required <= tables:
+                    complete_at = index
+                    break
+        record["searches"] = run.searches
+        record["search_count"] = len(run.searches)
+        record["model_calls"] = run.model_calls
+        record["tables_complete"] = complete_at is not None
+        record["complete_at_search"] = complete_at
+    elif relevant_tables is not None:
         record["tables_complete"] = run.hit_tables is not None and set(relevant_tables) <= run.hit_tables
     if run.predicted_sql is not None:
         record["predicted_sql"] = run.predicted_sql
-        record.update(run.token_usage)
+    if run.token_usage is not None:
+        record["prompt_tokens"], record["completion_tokens"] = run.token_usage
     if run.result is not None:
         record["valid_sql"] = True
         record["row_count"] = run.result["row_count"]
@@ -126,7 +181,41 @@ def _tables_complete_summary(records: list[CaseRecord]) -> dict:
                             for database in databases}}
 
 
+def _completion_timing(records: list[CaseRecord]) -> dict:
+    """按首次拿全的时机统计题数、严格匹配数和内容匹配数。"""
+    timing = {key: {"cases": 0, "matched": 0, "content_matched": 0} for key in ("first", "later", "incomplete")}
+    for record in records:
+        at = record["complete_at_search"]
+        group = timing["incomplete" if at is None else "first" if at == 1 else "later"]
+        group["cases"] += 1
+        group["matched"] += record["execution_match"]
+        group["content_matched"] += record["content_match"]
+    return timing
+
+
+def _retrieval_trace_summary(records: list[CaseRecord]) -> dict:
+    """汇总自主检索调用数、拿全时机和过度检索近似值。"""
+    counts = Counter(record["search_count"] for record in records)
+    databases: dict[str, list[CaseRecord]] = {}
+    for record in records:
+        databases.setdefault(record["database_id"], []).append(record)
+    return {
+        "search_count_distribution": {str(count): cases for count, cases in sorted(counts.items())},
+        "mean_search_count": sum(record["search_count"] for record in records) / len(records) if records else None,
+        "zero_search": {"cases": counts[0], "content_matched": sum(
+            record["content_match"] for record in records if record["search_count"] == 0)},
+        "retrieval_limit_cases": sum(record.get("error_type") == "retrieval_limit" for record in records),
+        "potential_over_retrieval_cases": sum(
+            record["complete_at_search"] == 1 and record["search_count"] > 1 for record in records),
+        "completion_timing": {
+            "overall": _completion_timing(records),
+            "by_database": {database: _completion_timing(group) for database, group in databases.items()},
+        },
+    }
+
+
 def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator = generate_sql,
+              chat_model: BaseChatModel | None = None,
               workers: int = 1, context_source: ContextSource = "schema",
               structure_format: StructureFormat = "columns",
               knowledge_scopes: dict[str, KnowledgeScope] | None = None,
@@ -142,19 +231,18 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
         cases_path：题集文件，JSON 列表，每题含 db_id、question 和金标准 SQL。
         settings：数据目录、模型和 SQL 执行上限。
         generator：SQL 生成函数；测试可注入固定结果。workers 大于 1 时会被多个线程同时调用。
+        chat_model：自主检索使用的聊天模型，可注入脚本化假模型。
         workers：同时在跑的题数，默认 1。工作线程里只跑查询图和金标准 SQL；结果比对、逐题记录
             和进度事件都在调用方的线程里。每题的 latency_ms 从这道题开始跑图量到金标准 SQL 执行完，
             不含排队和结果比对；大于 1 时会被同时进行的请求拉高，耗时只在线程数相同的运行之间比较。
         context_source：编译查询图时选的 Schema 来源，默认 schema；记进报告。
         structure_format：knowledge 来源里表结构的写法，编译查询图时传入。
-        knowledge_scopes：每题调用查询图时作为运行时 context 传入的"db_id → Knowledge Scope"对照表；
-            只有 knowledge 来源会用。
+        knowledge_scopes：每题调用查询图时作为运行时 context 传入的"db_id → Knowledge Scope"对照表。
         knowledge_reader：knowledge 来源读出一个 Scope 全部 Chunk 的函数，默认读知识库；retrieval 来源打开
             small_to_big 时也用它取命中表的完整 Document。
         method、rerank、retriever、table_chunk_reader：retrieval 来源的检索配置、检索函数和表 Chunk 读取
             函数，编译查询图时传入；small_to_big 同样在编译时传入（见 build_query_graph）。批量运行应传入共用客户端的检索函数（api.run_graph 传 shared_retriever）。
-        relevant_tables：retrieval 来源下题号 → Relevant Set 的表，用来记逐题的 tables_complete；有题缺了时
-            在开始前报 ValueError。
+        relevant_tables：retrieval 和 agentic 来源下题号 → Relevant Set 的表，有题缺了时在开始前报 ValueError。
         run_context：外层运行上下文，事件和 SQL 审计都写进它；由调用方发布结果和关闭。
     返回：
         EvalReport。records 按题集顺序排列，与哪题先跑完无关。
@@ -187,14 +275,17 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
                 retrieval_versions.append(version)
         return result
 
-    graph = build_query_graph(settings, generator=generator, run_context=run_context, context_source=context_source,
+    graph = build_query_graph(settings, generator=generator, chat_model=chat_model, run_context=run_context,
+                              context_source=context_source,
                               structure_format=structure_format, knowledge_reader=knowledge_reader,
-                              retriever=recording_retriever, table_chunk_reader=table_chunk_reader,
+                              retriever=recording_retriever if context_source == "retrieval" else retriever,
+                              table_chunk_reader=table_chunk_reader,
                               method=method, rerank=rerank, small_to_big=small_to_big)
     query_context = QueryContext(knowledge_scopes=knowledge_scopes or {})
+    relevant_tables = relevant_tables or {}
     # 缺 Relevant Set 的题不能按空集合判成"拿全"：开始前就拒绝。
-    if context_source == "retrieval":
-        missing = [case["question_id"] for case in cases if case["question_id"] not in (relevant_tables or {})]
+    if context_source in ("retrieval", "agentic"):
+        missing = [case["question_id"] for case in cases if case["question_id"] not in relevant_tables]
         if missing:
             raise ValueError(f"no relevant set for questions {missing}")
     middleware = run_context.graph_middleware(row_count=query_result_row_count)
@@ -235,7 +326,8 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
                 run_id=fields["graph_run_id"], parent_run_id=batch_run_id, database_id=case["db_id"],
                 question_id=case.get("question_id"), case_index=position + 1,
             )
-            in_flight[pool.submit(_run_case, graph, config, query_context, case, settings, run_context)] = position
+            in_flight[pool.submit(_run_case, graph, config, query_context, case, settings, run_context,
+                                  agentic=context_source == "agentic")] = position
 
         for _ in range(workers):
             submit_next()
@@ -248,7 +340,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
                 record = _case_record(
                     position, cases[position], run, fields["graph_run_id"],
                     relevant_tables=relevant_tables[cases[position]["question_id"]]
-                    if context_source == "retrieval" else None)
+                    if context_source in ("retrieval", "agentic") else None)
                 records[position] = record
                 completed += 1
                 success_count += int(record["execution_match"])
@@ -261,21 +353,26 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
                 }
                 if "error_type" in record:
                     finished_fields["error_type"] = record["error_type"]
+                if context_source == "agentic":
+                    finished_fields.update(search_count=record["search_count"], model_calls=record["model_calls"])
                 progress.info("eval_case_finished", extra=finished_fields)
                 # 这道题处理完了才提交下一道：主线程在这之前出错或被中断，就不会再有新题开始。
                 submit_next()
 
+    completed_records = cast(list[CaseRecord], records)  # 所有已提交的题都已写回各自的位置。
     result = build_report(
         cases_path=cases_path, case_bytes=case_bytes, settings=settings,
-        provider="graph", run_id=batch_run_id, records=records,
-        evidence_mode="none", prompt_version=PROMPT_VERSION,
+        provider="graph", run_id=batch_run_id, records=completed_records,
+        evidence_mode="none", prompt_version=AGENT_PROMPT_VERSION if context_source == "agentic" else PROMPT_VERSION,
         graph_version=GRAPH_VERSION,
     )
     result["workers"] = workers
     result["context_source"] = context_source
     if context_source == "retrieval":
         result["retrieval"] = retrieval_versions
-        result["tables_complete"] = _tables_complete_summary(records)
+        result["tables_complete"] = _tables_complete_summary(completed_records)
+    elif context_source == "agentic":
+        result["retrieval_trace"] = _retrieval_trace_summary(completed_records)
     summary = result["summary"]
     progress.info("eval_finished", extra={
         "run_id": batch_run_id, "component": "evaluation", "provider": "graph",

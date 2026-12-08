@@ -28,6 +28,15 @@
 
 `--evidence-mode oracle` 会把 BIRD 的人工提示（evidence）交给模型。这是隔离实验，不代表系统真实的能力，默认为 `none`。
 
+### 自主检索评测
+
+使用 `querypilot eval graph --context-source agentic --cases <SQL题集> --retrieval-cases <检索题集>`。Scope 按库获取，Relevant Set 按题号匹配。自主检索固定用 `agent-v1`、hybrid、开启重排、`top_k=10` 和 `columns`，每题最多检索 5 次。`--method`、`--no-rerank` 和 `--small-to-big` 会在创建运行记录前被拒绝。报告和运行配置会保留图版本、提示词版本、检索设置、渲染版本和 Scope。
+
+- `search_count` 按返回的 `search_knowledge` 工具消息计数，并行调用逐个计入。超限整批拒绝的调用尚无工具结果。`model_calls` 包括启动后失败的模型调用。token 用量汇总各次模型回复，用量有缺失时对应项为空。
+- `tables_complete` 用各次检索命中的表的并集判断。`complete_at_search` 是第一次查齐 Relevant Set 的检索序号，从 1 开始。零次检索记为未查齐，未查齐的序号为空。
+- `retrieval_trace` 汇总检索次数分布、平均值、零检索题数及其内容匹配数、超限题数，以及首次查齐的时机及对应匹配数。查齐时机分为第一次、之后和未查齐，分别给出全局与分库统计。首次查齐后仍继续检索的题数是过度检索的近似值，后续检索仍可能补充列或关联信息。
+- 私有逐题记录 `searches` 保留每次的查询和命中的表，失败时记录类别。运行事件记录调用数与失败类别。`eval export-public` 导出计数、查齐时机与汇总，排除私有的 `searches` 字段。
+
 ## 计分
 
 每道题有两个口径的结果（定义见 [GLOSSARY](../../GLOSSARY.md)，主指标的取舍见 [ADR 0003](../adr/0003-content-match-as-primary-sql-metric.md)）：

@@ -25,7 +25,7 @@ from querypilot.retrieval.api import (
 )
 from querypilot.runtime.api import Settings
 from querypilot.sql_generation.api import (
-    AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql, strip_sql_fence,
+    AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql, strip_sql_fence, total_chat_tokens,
 )
 
 from ._context import (
@@ -42,7 +42,7 @@ GRAPH_VERSION = "single-v3"
 ContextSource = Literal["schema", "ddl", "knowledge", "retrieval", "agentic"]
 """模型收到的 Schema 来源，编译图时选定；取值含义见 build_query_graph。"""
 
-KNOWLEDGE_SOURCES: tuple[ContextSource, ...] = ("knowledge", "retrieval")
+KNOWLEDGE_SOURCES: tuple[ContextSource, ...] = ("knowledge", "retrieval", "agentic")
 """读知识库的来源：调用图时要在运行时 context 里给出 Knowledge Scope，评测要给检索题集。"""
 
 RETRIEVAL_CALL_LIMIT = 5
@@ -313,20 +313,11 @@ def build_query_graph(
         """去掉最终回复的 SQL 围栏，并汇总每次模型回复的 token 用量。"""
         messages = state["messages"]
         model_replies = [message for message in messages if isinstance(message, AIMessage)]
-
-        def total_tokens(key: Literal["input_tokens", "output_tokens"]) -> int | None:
-            total = 0
-            for reply in model_replies:
-                count = reply.usage_metadata.get(key) if reply.usage_metadata is not None else None
-                if count is None:
-                    return None
-                total += count
-            return total
-
+        prompt_tokens, completion_tokens = total_chat_tokens(model_replies)
         return {
             "generated_sql": strip_sql_fence(messages[-1].text),
-            "prompt_tokens": total_tokens("input_tokens"),
-            "completion_tokens": total_tokens("output_tokens"),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
         }
 
     # 每种来源在 generate_sql 之前的节点；之后的三个节点所有来源相同。

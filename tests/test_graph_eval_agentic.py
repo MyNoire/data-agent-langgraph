@@ -1,0 +1,219 @@
+"""通过公开评测入口验证自主检索的逐题轨迹与报告。"""
+
+import json
+from shutil import copyfile
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from querypilot.databases.api import DatabaseRegistry
+from querypilot.evaluation.api import export_public, run_graph
+from querypilot.retrieval.api import KnowledgeRetrievalError
+
+from test_graph_agentic_source import ScriptedChatModel, _search
+from test_graph_context_source import _shop
+from test_graph_eval_knowledge import _retrieval_cases
+from test_graph_knowledge_source import CUSTOMERS_TABLE, ORDERS_TABLE, SHOP_SCOPE, _hit
+from test_graph_retrieval_source import ORDERS_HITS, _recording_table_reader, _result
+
+
+SQL = "SELECT customers.name, orders.total FROM orders JOIN customers ON orders.customer_id = customers.id ORDER BY orders.id"
+ORDER_QUERY = "fixture-private-order-query"
+CUSTOMER_QUERY = "fixture-private-customer-query"
+CUSTOMER_HITS = [_hit(1, ["table", "shop", "main", "customers"], CUSTOMERS_TABLE, "customers")]
+
+
+def _case(question_id, *, database_id="shop"):
+    return {"question_id": question_id, "db_id": database_id, "question": f"Case {question_id}", "SQL": SQL}
+
+
+def _evaluation(tmp_path, cases):
+    settings = _shop(tmp_path).model_copy(update={"artifacts_dir": tmp_path / "artifacts"})
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps(cases), encoding="utf-8")
+    return path, settings
+
+
+def _retrieve(request):
+    return _result(request, {ORDER_QUERY: ORDERS_HITS, CUSTOMER_QUERY: CUSTOMER_HITS}.get(request.query, []))
+
+
+def _run(cases, settings, model, relevant_tables, *, retriever=_retrieve, scopes=None):
+    return run_graph(
+        cases, settings, context_source="agentic", chat_model=model,
+        knowledge_scopes=scopes or {"shop": SHOP_SCOPE}, relevant_tables=relevant_tables, retriever=retriever,
+        table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE, "customers": CUSTOMERS_TABLE}),
+    )
+
+
+def test_agentic_report_records_when_successive_searches_first_cover_all_tables(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    model = ScriptedChatModel(_search(ORDER_QUERY), _search(CUSTOMER_QUERY, "call-2"), AIMessage(content=SQL))
+
+    report = _run(cases, settings, model, {1: ["orders", "customers"]})
+
+    record, = report["records"]
+    assert (record["search_count"], record["model_calls"]) == (2, 3)
+    assert (record["tables_complete"], record["complete_at_search"]) == (True, 2)
+    assert record["searches"] == [
+        {"query": ORDER_QUERY, "tables": ["orders"]},
+        {"query": CUSTOMER_QUERY, "tables": ["customers"]},
+    ]
+    assert record["execution_match"] is True
+
+
+def test_agentic_summary_preserves_failed_and_zero_search_cases(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1), _case(2), _case(3), _case(4, database_id="annex"),
+                                              _case(5, database_id="annex")])
+    annex_path = settings.data_dir / "annex.sqlite"
+    copyfile(settings.data_dir / "shop.sqlite", annex_path)
+    DatabaseRegistry(settings.data_dir).register("annex", annex_path)
+
+    def retrieve(request):
+        if request.query == "failed-search":
+            raise KnowledgeRetrievalError("embedding_error", "检索向量不可用")
+        return _retrieve(request)
+
+    parallel = AIMessage(content="", tool_calls=[
+        {"name": "search_knowledge", "args": {"query": query}, "id": f"call-{index}"}
+        for index, query in enumerate((ORDER_QUERY, CUSTOMER_QUERY), start=1)
+    ])
+    exceeds_budget = AIMessage(content="", tool_calls=[
+        {"name": "search_knowledge", "args": {"query": ORDER_QUERY}, "id": f"excess-{index}"}
+        for index in range(6)
+    ], usage_metadata={"input_tokens": 40, "output_tokens": 15, "total_tokens": 55})
+    model = ScriptedChatModel(
+        parallel, AIMessage(content=SQL),
+        AIMessage(content=SQL),
+        _search(ORDER_QUERY), _search(CUSTOMER_QUERY, "call-2"), AIMessage(content="SELECT name, 0 FROM customers"),
+        _search("failed-search"),
+        exceeds_budget,
+    )
+
+    report = _run(cases, settings, model, {1: ["orders", "customers"], 2: [], 3: ["orders"], 4: ["orders"], 5: ["orders"]},
+                  retriever=retrieve, scopes={"shop": SHOP_SCOPE, "annex": SHOP_SCOPE.model_copy(update={"database_id": "annex"})})
+
+    parallel_record, zero, first, failed, limit = report["records"]
+    assert parallel_record["searches"] == [{"query": ORDER_QUERY, "tables": ["orders"]},
+                                           {"query": CUSTOMER_QUERY, "tables": ["customers"]}]
+    assert (parallel_record["search_count"], parallel_record["model_calls"], parallel_record["complete_at_search"]) == (2, 2, 2)
+    assert (zero["search_count"], zero["tables_complete"], zero["complete_at_search"]) == (0, False, None)
+    assert first["complete_at_search"] == 1
+    assert failed["searches"] == [{"query": "failed-search", "error_type": "embedding_error"}]
+    assert (failed["error_type"], failed["model_calls"]) == ("embedding_error", 1)
+    assert (limit["error_type"], limit["search_count"], limit["model_calls"]) == ("retrieval_limit", 0, 1)
+    assert (limit["prompt_tokens"], limit["completion_tokens"]) == (40, 15)
+    assert report["token_usage"]["prompt_tokens"]["total"] == 40
+    assert report["retrieval_trace"] == {
+        "search_count_distribution": {"0": 2, "1": 1, "2": 2},
+        "mean_search_count": 1.0,
+        "zero_search": {"cases": 2, "content_matched": 1},
+        "retrieval_limit_cases": 1,
+        "potential_over_retrieval_cases": 1,
+        "completion_timing": {
+            "overall": {
+                "first": {"cases": 1, "matched": 0, "content_matched": 0},
+                "later": {"cases": 1, "matched": 1, "content_matched": 1},
+                "incomplete": {"cases": 3, "matched": 1, "content_matched": 1},
+            },
+            "by_database": {
+                "shop": {
+                    "first": {"cases": 1, "matched": 0, "content_matched": 0},
+                    "later": {"cases": 1, "matched": 1, "content_matched": 1},
+                    "incomplete": {"cases": 1, "matched": 1, "content_matched": 1},
+                },
+                "annex": {
+                    "first": {"cases": 0, "matched": 0, "content_matched": 0},
+                    "later": {"cases": 0, "matched": 0, "content_matched": 0},
+                    "incomplete": {"cases": 2, "matched": 0, "content_matched": 0},
+                },
+            },
+        },
+    }
+
+
+def test_agentic_run_publishes_only_trace_counts_and_records_its_configuration(tmp_path):
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    search = _search(ORDER_QUERY)
+    search.usage_metadata = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    final = AIMessage(content=SQL, usage_metadata={"input_tokens": 20, "output_tokens": 4, "total_tokens": 24})
+
+    report = _run(cases, settings, ScriptedChatModel(search, final), {1: ["orders"]})
+    run_dir = next(settings.artifacts_dir.glob(f"runs/evaluation/*/{report['run_id']}"))
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))["parameters"]
+    public = export_public(run_dir, tmp_path / "public.json")
+    events_json = (run_dir / "events.jsonl").read_text(encoding="utf-8")
+    finished, = [event for line in events_json.splitlines() if (event := json.loads(line))["event"] == "eval_case_finished"]
+
+    assert report["records"][0]["searches"] == [{"query": ORDER_QUERY, "tables": ["orders"]}]
+    assert ORDER_QUERY not in events_json
+    assert ORDER_QUERY not in (tmp_path / "public.json").read_text(encoding="utf-8")
+    assert "searches" not in public["records"][0]
+    assert (finished["search_count"], finished["model_calls"]) == (1, 2)
+    assert {key: public["records"][0][key] for key in ("search_count", "model_calls", "complete_at_search")} == {
+        "search_count": 1, "model_calls": 2, "complete_at_search": 1,
+    }
+    assert public["retrieval_trace"] == report["retrieval_trace"]
+    assert report["token_usage"]["prompt_tokens"]["total"] == 30
+    assert report["token_usage"]["completion_tokens"]["total"] == 6
+    expected_config = {
+        "graph_version": "single-v3", "prompt_version": "agent-v1", "retrieval_limit": 5,
+        "method": "hybrid", "rerank": True, "top_k": 10, "structure_format": "columns",
+        "schema_render_version": "r5-schema-v3", "knowledge_scopes": {"shop": SHOP_SCOPE.model_dump()},
+    }
+    for artifact in (config, report, public):
+        assert {key: artifact[key] for key in expected_config} == expected_config
+
+
+@pytest.mark.parametrize("flags", [None, ["--method", "hybrid"], ["--no-rerank"], ["--small-to-big"]])
+def test_cli_rejects_invalid_agentic_options_before_creating_a_run(tmp_path, monkeypatch, flags):
+    from querypilot.entrypoints import cli
+    from querypilot.evaluation.sql import api as evaluation_api
+
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **options: ScriptedChatModel(AIMessage(content=SQL)))
+    monkeypatch.setattr(evaluation_api, "shared_retriever", lambda method, rerank: _retrieve)
+    args = ["eval", "graph", "--cases", str(cases), "--context-source", "agentic"]
+    if flags is not None:
+        args.extend(["--retrieval-cases", str(_retrieval_cases(tmp_path, [SHOP_SCOPE])), *flags])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+
+    assert error.value.code == 2
+    assert not settings.artifacts_dir.exists()
+
+
+def test_cli_runs_agentic_with_the_retrieval_cases(tmp_path, monkeypatch, capsys):
+    from querypilot.entrypoints import cli
+    from querypilot.evaluation.sql import api as evaluation_api
+
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    model = ScriptedChatModel(_search(ORDER_QUERY), AIMessage(content=SQL))
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **options: model)
+    monkeypatch.setattr(evaluation_api, "shared_retriever", lambda method, rerank: _retrieve)
+    monkeypatch.setattr(evaluation_api, "load_table_chunks", _recording_table_reader([], {"orders": ORDERS_TABLE}))
+
+    assert cli.main(["eval", "graph", "--cases", str(cases), "--context-source", "agentic",
+                     "--retrieval-cases", str(_retrieval_cases(tmp_path, [SHOP_SCOPE]))]) == 0
+
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert summary["retrieval_trace"]["search_count_distribution"] == {"1": 1}
+    assert summary["knowledge_scopes"] == {"shop": SHOP_SCOPE.model_dump()}
+    assert ORDER_QUERY not in output.out and ORDER_QUERY not in output.err
+
+
+def test_agentic_run_counts_a_model_call_that_raises_before_returning_a_reply(tmp_path):
+    class UnavailableModel(ScriptedChatModel):
+        def invoke(self, messages):
+            raise ConnectionError("模型不可用")
+
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    report = _run(cases, settings, UnavailableModel(), {1: ["orders"]})
+
+    record, = report["records"]
+    assert (record["error_type"], record["model_calls"], record["search_count"]) == ("ConnectionError", 1, 0)
+    assert record["prompt_tokens"] is None and record["completion_tokens"] is None
