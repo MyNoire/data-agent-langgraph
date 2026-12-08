@@ -25,3 +25,6 @@
 - 图、线程池和运行记录各建一次。主线程当前一遍的任务收齐后才能提交下一遍，逐题记录和子运行 ID 按全局位置生成。
 - `pass_k` 按题集位置对齐各遍，分别判断严格匹配和内容匹配。重复题号也各自计分。`repeats=1` 只在报告顶层添加遍数。
 - 关闭 LangSmith 追踪后运行 `uv run --no-sync pytest tests/test_graph_eval_repeats.py tests/test_graph_eval.py tests/test_graph_eval_agentic.py tests/test_graph_eval_knowledge.py tests/test_graph_eval_retrieval.py tests/test_eval.py tests/contracts/test_cli.py tests/runtime tests/architecture/test_module_boundaries.py -q --tb=short -p no:cacheprovider`，结果为 `234 passed`。补做 `tests/test_graph_eval_repeats.py`，结果为 `14 passed`。
+- 规格审查发现，旧版冻结 100 题缺少逐题 `frozen` 标记。多遍评测在相邻冻结清单的题号与题集顺序完全一致时，在内存里补齐缺失标记，避免冻结题计入 `pass_k`。用本地题集只读核对，冻结集识别出 100 道冻结题，12 题开发集识别出 0 道。
+- 工程审查后，调度直接使用当前遍次生成进度事件和逐题记录，并在每遍开始时生成全局位置。回归测试覆盖并发、记录顺序和中断行为。
+- 审查修正后重跑上述命令，结果为 `235 passed`。重复评测测试单独运行，结果为 `15 passed`。相关源文件的 mypy 检查报告 11 条既有诊断。

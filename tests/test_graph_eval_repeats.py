@@ -171,3 +171,21 @@ def test_agentic_repeats_keep_each_attempts_searches_separate(tmp_path):
     assert (second["repeat"], second["search_count"], second["model_calls"]) == (2, 0, 1)
     assert report["retrieval_trace"]["search_count_distribution"] == {"0": 1, "1": 1}
     assert report["repeat_summary"]["pass_k"]["strict_matched"] == 1
+
+
+def test_repeats_recognize_a_legacy_frozen_set_from_its_manifest(tmp_path):
+    path, settings = _sample_run(tmp_path, _cases(2))
+    original = path.read_bytes()
+    path.with_name(f"{path.stem}_manifest.json").write_text(
+        json.dumps({"preflight": {"max_rows": 10000}, "question_ids": [1, 2]}), encoding="utf-8",
+    )
+    generator = lambda *_: GeneratedSql(MATCHING_SQL)
+
+    repeated = run_graph(path, settings, generator=generator, repeats=2)
+    single = run_graph(path, settings, generator=generator)
+
+    assert all(record["frozen"] is True for record in repeated["records"])
+    assert repeated["repeat_summary"]["pass_k"] == {"cases": 0, "strict_matched": 0, "content_matched": 0}
+    assert repeated["repeat_summary"]["by_repeat"][0]["frozen"]["strict_matched"] == 2
+    assert "frozen" not in single["records"][0]
+    assert path.read_bytes() == original

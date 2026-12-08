@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from querypilot.runtime.api import Settings
 from querypilot.databases.api import execute_sql
 from querypilot.sql_generation.api import AGENT_PROMPT_VERSION, PROMPT_VERSION, generate_sql, total_chat_tokens
+from ._cases import mark_legacy_frozen_cases
 from ._compare import content_match, strict_execution_match
 from ._results import (
     CaseRecord, EvalReport, build_report, finish_case_record, new_case_record, summarize_repeats, summarize_retrieval_trace,
@@ -254,6 +255,8 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
     cases = json.loads(case_bytes)
     if not isinstance(cases, list):
         raise ValueError("evaluation cases must be a JSON list")
+    if repeats > 1:
+        cases = mark_legacy_frozen_cases(cases_path, cases)
     batch_run_id = run_context.run_id
     # 记下每次检索实际用到的版本（方法、两个 Profile、检索配置版本），不同的才记；工作线程会同时写。
     retrieval_versions: list[dict] = []
@@ -293,7 +296,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
         "evidence_mode": "none", "total_cases": total_cases,
     })
 
-    def case_fields(position: int, case: dict) -> dict:
+    def case_fields(position: int, case: dict, repeat: int) -> dict:
         """一道题的事件公共字段，position 是它在整个运行里从零开始的位置。"""
         fields = {
             "run_id": batch_run_id, "graph_run_id": f"{batch_run_id}:case:{position + 1}",
@@ -302,7 +305,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
             "case_index": position + 1, "total_cases": total_cases,
         }
         if repeats > 1:
-            fields["repeat"] = position // len(cases) + 1
+            fields["repeat"] = repeat
         return fields
 
     # 每题一个位置：哪题先跑完都放回自己的位置，报告的顺序就与完成顺序无关。
@@ -312,38 +315,36 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
     failure_count = 0
     completed = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        def submit_next(waiting: Iterator[int]) -> None:
+        def submit_next(waiting: Iterator[tuple[int, dict]], repeat: int) -> None:
             """还有没提交的题就提交一道；主线程是唯一提交任务的地方。"""
-            position = next(waiting, None)
-            if position is None:
+            queued = next(waiting, None)
+            if queued is None:
                 return
-            case = cases[position % len(cases)]
-            fields = case_fields(position, case)
+            position, case = queued
+            fields = case_fields(position, case, repeat)
             progress.info("eval_case_started", extra=fields)
             config = middleware.config(
                 run_id=fields["graph_run_id"], parent_run_id=batch_run_id, database_id=case["db_id"],
                 question_id=case.get("question_id"), case_index=position + 1,
             )
             in_flight[pool.submit(_run_case, graph, config, query_context, case, settings, run_context,
-                                  agentic=context_source == "agentic")] = position
+                                  agentic=context_source == "agentic")] = (position, case)
 
-        for repeat_index in range(repeats):
-            start = repeat_index * len(cases)
-            waiting = iter(range(start, start + len(cases)))
+        for repeat in range(1, repeats + 1):
+            waiting = enumerate(cases, start=(repeat - 1) * len(cases))
             for _ in range(workers):
-                submit_next(waiting)
+                submit_next(waiting, repeat)
             while in_flight:
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                 # 先取出同一批已完成的任务，确保工作线程的异常在补发任务前抛出。
                 finished = [(in_flight.pop(future), future.result()) for future in done]
-                for position, run in finished:
-                    case = cases[position % len(cases)]
-                    fields = case_fields(position, case)
+                for (position, case), run in finished:
+                    fields = case_fields(position, case, repeat)
                     record = _case_record(
                         position, case, run, fields["graph_run_id"], relevant_tables=relevant_tables[case["question_id"]]
                         if context_source in ("retrieval", "agentic") else None)
                     if repeats > 1:
-                        record["repeat"] = repeat_index + 1
+                        record["repeat"] = repeat
                     records[position] = record
                     completed += 1
                     success_count += int(record["execution_match"])
@@ -360,7 +361,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
                         finished_fields.update(search_count=record["search_count"], model_calls=record["model_calls"])
                     progress.info("eval_case_finished", extra=finished_fields)
                     # 主线程处理完一道题才提交同一遍的下一道题。
-                    submit_next(waiting)
+                    submit_next(waiting, repeat)
 
     completed_records = cast(list[CaseRecord], records)  # 所有已提交的题都已写回各自的位置。
     result = build_report(

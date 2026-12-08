@@ -155,7 +155,7 @@ def summarize_repeats(records: list[CaseRecord], repeats: int) -> dict:
             values = [round_counts[split][name] for round_counts in counts_by_repeat]
             mean_and_range[split][name] = {"mean": statistics.fmean(values), "min": min(values), "max": max(values)}
 
-    non_frozen = [attempts for attempts in zip(*rounds, strict=True) if attempts[0].get("frozen") is not True]
+    non_frozen = [attempts for attempts in zip(*rounds) if attempts[0].get("frozen") is not True]
     pass_k = {"cases": len(non_frozen), **{
         name: sum(all(record["outcome"] != "error" and record[key] for record in attempts) for attempts in non_frozen)
         for name, key in metrics}}

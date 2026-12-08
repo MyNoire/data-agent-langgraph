@@ -14,6 +14,23 @@ class SqlCaseSetError(ValueError):
         self.error_type = error_type
 
 
+def mark_legacy_frozen_cases(cases_path: Path, cases: list[dict]) -> list[dict]:
+    """题号与旧版冻结清单完全对应时，为运行中的题目补上冻结标记。"""
+    if all("frozen" in case for case in cases):
+        return cases
+    manifest_path = cases_path.with_name(f"{cases_path.stem}_manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return cases
+    # 旧版冻结清单有 preflight 记录，question_ids 是整个题集的冻结题号，顺序与导入文件一致。
+    if isinstance(manifest, dict) and "preflight" in manifest and manifest.get("question_ids") == [
+        case.get("question_id") for case in cases
+    ]:
+        return [case if "frozen" in case else {**case, "frozen": True} for case in cases]
+    return cases
+
+
 def select_database_cases(source: Path, database_ids: list[str], frozen_manifest: Path, output: Path) -> dict:
     """生成指定数据库的 SQL 题集。
 
