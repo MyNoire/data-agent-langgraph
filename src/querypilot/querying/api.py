@@ -3,12 +3,15 @@
 from querypilot.runtime.api import Settings
 from querypilot.sql_generation.api import PROMPT_VERSION, SqlGenerator, generate_sql
 from ._retrieval_tool import build_retrieval_tool
-from .models import RETRYABLE_SEARCH_ERRORS, QueryInput, QueryOutput, QueryState, QueryContext, SearchOutcome
+from .models import (
+    AgentLimitError, RETRYABLE_SEARCH_ERRORS, QueryInput, QueryOutput, QueryState, QueryContext, SearchOutcome,
+)
 from ._context import TableContext, assemble_context
 from ._render import SCHEMA_RENDER_VERSION, StructureFormat, render_context
 from ._serving import start_serving
 from ._single_graph import (
-    GRAPH_VERSION, KNOWLEDGE_SOURCES, RETRIEVAL_TOP_K, ContextSource, build_query_graph, query_result_row_count,
+    GRAPH_VERSION, KNOWLEDGE_SOURCES, RETRIEVAL_CALL_LIMIT, RETRIEVAL_TOP_K, ContextSource, build_query_graph,
+    query_result_row_count,
 )
 
 
@@ -36,4 +39,4 @@ def ask(database_id: str, question: str, settings: Settings, *, generator: SqlGe
         return result
 
 
-__all__ = ["ask", "build_query_graph", "build_retrieval_tool", "start_serving", "GRAPH_VERSION", "ContextSource", "TableContext", "assemble_context", "render_context", "StructureFormat", "SCHEMA_RENDER_VERSION", "QueryInput", "QueryOutput", "QueryState", "SqlGenerator", "query_result_row_count", "QueryContext", "RETRIEVAL_TOP_K", "KNOWLEDGE_SOURCES", "SearchOutcome", "RETRYABLE_SEARCH_ERRORS"]
+__all__ = ["ask", "build_query_graph", "build_retrieval_tool", "start_serving", "GRAPH_VERSION", "ContextSource", "TableContext", "assemble_context", "render_context", "StructureFormat", "SCHEMA_RENDER_VERSION", "QueryInput", "QueryOutput", "QueryState", "SqlGenerator", "query_result_row_count", "QueryContext", "RETRIEVAL_TOP_K", "KNOWLEDGE_SOURCES", "SearchOutcome", "RETRYABLE_SEARCH_ERRORS", "AgentLimitError", "RETRIEVAL_CALL_LIMIT"]

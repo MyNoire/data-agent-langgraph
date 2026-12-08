@@ -18,7 +18,7 @@ from .models import QueryContext, SearchOutcome
 
 def _failure(error_type: str, reason: str) -> tuple[str, SearchOutcome]:
     """一次预期内的失败：给模型看的三行（类别、原因、能否改写查询后重试），和给图的结构化结果。"""
-    outcome = SearchOutcome(error_type=error_type)
+    outcome = SearchOutcome(error_type=error_type, reason=reason)
     advice = "可以改写查询后重试" if outcome.retryable else "不要重试"
     return f"类别: {error_type}\n原因: {reason}\n{advice}", outcome
 
@@ -43,7 +43,7 @@ def build_retrieval_tool(
         写法的 Retrieval Context，后者与 retrieval 来源逐字相同；SearchOutcome 带同样顺序的表名。
         不设分数阈值。
 
-        预期内的失败时 SearchOutcome 带类别，文本是三行：类别、原因、能否改写查询后重试（input_error、no_match 可以，其余不要重试）：
+        预期内的失败时 SearchOutcome 带类别和原因，文本是三行：类别、原因、能否改写查询后重试（input_error、no_match 可以，其余不要重试）：
         当前库被启动核对停用（沿用启动时的类别 knowledge_stale 或 database_unavailable，不检索）；
         当前库没有在用语料（scope_not_configured，不检索）；检索或读表 Chunk 时检索层报的 KnowledgeRetrievalError
         （沿用类别，含查询不合格的 input_error）；没有候选（no_match）；命中的表缺表 Chunk（knowledge_state_error）。

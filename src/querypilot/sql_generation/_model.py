@@ -40,6 +40,11 @@ def direct_prompt(question: str, schema: str, evidence: str = "") -> str:
     )
 
 
+def strip_sql_fence(text: str) -> str:
+    """去掉模型输出首尾的 SQL 代码围栏和空白。"""
+    return text.strip().removeprefix("```sql").removesuffix("```").strip()
+
+
 def generate_sql(question: str, schema: str, evidence: str, settings: Settings) -> GeneratedSql:
     """调用 OpenAI-compatible 服务生成候选 SQL。
 
@@ -62,7 +67,7 @@ def generate_sql(question: str, schema: str, evidence: str, settings: Settings) 
     if settings.model_temperature is not None:
         request["temperature"] = settings.model_temperature
     response = client.chat.completions.create(**request)
-    sql = (response.choices[0].message.content or "").strip().removeprefix("```sql").removesuffix("```").strip()
+    sql = strip_sql_fence(response.choices[0].message.content or "")
     usage = response.usage
     if usage is None:
         return GeneratedSql(sql)

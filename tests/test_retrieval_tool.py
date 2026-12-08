@@ -306,6 +306,7 @@ def test_a_database_without_an_active_corpus_is_reported_without_retrieving(tmp_
 
     assert "类别: scope_not_configured" in message.content
     assert message.artifact == SearchOutcome(error_type="scope_not_configured")
+    assert message.artifact.reason == "当前数据库没有配置在用的知识语料"
     assert re.search(r"原因: \S", message.content)
     assert "不要重试" in message.content
     assert "可以改写查询后重试" not in message.content

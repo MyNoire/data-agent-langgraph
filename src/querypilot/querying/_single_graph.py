@@ -7,23 +7,26 @@ schema、ddl、knowledge、retrieval 是线性的，没有条件边；agentic �
 
 from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import langsmith
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
+from langgraph.types import Send
 
 from querypilot.databases.api import execute_sql, format_schema, get_schema, get_table_ddl, validate_sql
 from querypilot.retrieval.api import (
-    KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult, load_scope_chunks,
-    load_table_chunks, retrieve_knowledge,
+    KnowledgeRetrievalError, KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult,
+    load_scope_chunks, load_table_chunks, retrieve_knowledge,
 )
 from querypilot.runtime.api import Settings
-from querypilot.sql_generation.api import AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql
+from querypilot.sql_generation.api import (
+    AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql, strip_sql_fence,
+)
 
 from ._context import (
     RETRIEVAL_TOP_K, assemble_context, expand_to_documents, retrieve_hits, retrieve_with_table_chunks,
@@ -31,7 +34,7 @@ from ._context import (
 )
 from ._render import StructureFormat, render_context
 from ._retrieval_tool import build_retrieval_tool
-from .models import QueryContext, QueryInput, QueryOutput, QueryState
+from .models import AgentLimitError, QueryContext, QueryInput, QueryOutput, QueryState, SearchOutcome
 
 GRAPH_VERSION = "single-v3"
 """查询图的实现版本，写进运行配置和评测报告；图的路径或节点职责变了就升版本。"""
@@ -42,17 +45,51 @@ ContextSource = Literal["schema", "ddl", "knowledge", "retrieval", "agentic"]
 KNOWLEDGE_SOURCES: tuple[ContextSource, ...] = ("knowledge", "retrieval")
 """读知识库的来源：调用图时要在运行时 context 里给出 Knowledge Scope，评测要给检索题集。"""
 
+RETRIEVAL_CALL_LIMIT = 5
+"""自主检索中一次请求允许的检索工具调用总数。"""
 
 
-def route_after_agent(state: QueryState) -> Literal["tools", "take_sql"]:
+def route_after_agent(state: QueryState) -> Literal["tools", "take_sql", "fail_retrieval_limit"]:
     """agentic 来源里模型回复之后去哪。
 
     参数:
         state: 图状态；messages 的最后一条是模型刚给出的回复（AIMessage）。
     返回:
-        "tools"：回复里有 tool 调用，去执行检索；"take_sql"：没有 tool 调用，把回复正文当作 SQL。
+        "take_sql"：没有 tool 调用，把回复正文当作 SQL。
+        "fail_retrieval_limit"：本批有 tool 调用，执行后总数会超出上限。
+        "tools"：本批有 tool 调用且在上限内，去执行检索。
     """
-    raise NotImplementedError("由用户结对编写（工单 02）")
+    messages = state["messages"]
+    used_calls = sum(isinstance(message, ToolMessage) for message in messages)
+    if used_calls + len(state["messages"][-1].tool_calls) > RETRIEVAL_CALL_LIMIT:
+        return "fail_retrieval_limit"
+    if state["messages"][-1].tool_calls:
+        return "tools"
+    return "take_sql"
+
+
+def route_after_tools(state: QueryState) -> Literal["agent"] | Send:
+    """读取本批 ToolMessage 的 artifact，决定返回 agent 或进入检索失败出口。
+
+    有不可重试的失败时，返回 Send("fail_retrieval", (error_type, reason))，
+    把本批第一个这样的结果的类别和原因交给失败节点。否则返回 "agent"。
+    """
+    messages = state["messages"]
+    tool_messages = []
+    for i in range(len(messages) - 1, -1, -1):
+        if not isinstance(messages[i], ToolMessage):
+            break
+        tool_messages.append(messages[i])
+    for i in range(len(tool_messages) - 1, -1, -1):
+        message = tool_messages[i]
+        if isinstance(message.artifact, SearchOutcome):
+            error_type = message.artifact.error_type
+            retryable = message.artifact.retryable
+            reason = message.artifact.reason
+            if error_type and not retryable:
+                return Send("fail_retrieval", (error_type, reason))
+            continue
+    return "agent"
 
 
 def query_result_row_count(output: Any) -> int | None:
@@ -84,7 +121,7 @@ def build_query_graph(
     small_to_big: bool = False,
     chat_model: BaseChatModel | None = None,
 ) -> CompiledStateGraph:
-    """编译 Schema → 模型 → SQL 校验 → 只读执行的线性图。
+    """编译从问题生成 SQL、校验并只读执行的查询图。
 
     参数:
         settings: 数据目录、模型连接信息及 SQL 执行上限。
@@ -263,9 +300,34 @@ def build_query_graph(
         """
         return {"messages": [agent_model.invoke([SystemMessage(AGENT_SYSTEM_PROMPT), *state["messages"]])]}
 
+    def fail_retrieval(failure: tuple[str, str]) -> NoReturn:
+        """抛出路由选中的检索失败，沿用工具给出的类别和原因。"""
+        error_type, reason = failure
+        raise KnowledgeRetrievalError(error_type, reason)
+
+    def fail_retrieval_limit(state: QueryState) -> NoReturn:
+        """超限时结束请求并报告检索次数超出上限。"""
+        raise AgentLimitError("retrieval_limit")
+
     def take_sql(state: QueryState) -> dict[str, Any]:
-        """把模型最后一条回复的正文当作候选 SQL，交给后面的 AST 检查。"""
-        return {"generated_sql": state["messages"][-1].text}
+        """去掉最终回复的 SQL 围栏，并汇总每次模型回复的 token 用量。"""
+        messages = state["messages"]
+        model_replies = [message for message in messages if isinstance(message, AIMessage)]
+
+        def total_tokens(key: Literal["input_tokens", "output_tokens"]) -> int | None:
+            total = 0
+            for reply in model_replies:
+                count = reply.usage_metadata.get(key) if reply.usage_metadata is not None else None
+                if count is None:
+                    return None
+                total += count
+            return total
+
+        return {
+            "generated_sql": strip_sql_fence(messages[-1].text),
+            "prompt_tokens": total_tokens("input_tokens"),
+            "completion_tokens": total_tokens("output_tokens"),
+        }
 
     # 每种来源在 generate_sql 之前的节点；之后的三个节点所有来源相同。
     prefix = {
@@ -284,8 +346,10 @@ def build_query_graph(
         agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
         builder.add_sequence([("load_schema", start_agent), ("agent", call_model)])
         builder.add_node("tools", ToolNode([search_tool]))
-        builder.add_conditional_edges("agent", route_after_agent, ["tools", "take_sql"])
-        builder.add_edge("tools", "agent")
+        builder.add_node("fail_retrieval", fail_retrieval)
+        builder.add_node("fail_retrieval_limit", fail_retrieval_limit)
+        builder.add_conditional_edges("agent", route_after_agent, ["tools", "take_sql", "fail_retrieval_limit"])
+        builder.add_conditional_edges("tools", route_after_tools, ["agent", "fail_retrieval"])
         builder.add_sequence([("take_sql", take_sql), ("validate_sql", validate), ("execute_sql", execute)])
     else:
         builder.add_sequence(prefix[context_source]
