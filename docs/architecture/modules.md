@@ -138,7 +138,11 @@ querypilot.evaluation.api 提供 run_direct/run_graph，返回原 EvalReport；r
 
 这些完整操作只在 `evaluation/sql/api.py` 实现，根 `evaluation.api` 普通重导出同一个函数和类型，不再包一层转发。调用方原有导入不变；已有 generator 参数继续用于固定生成器注入。SQL 批次沿用 operation=evaluation，实际最外层配置标明 mode=sql；完整无预测报告仍是完成批次，不因搬迁改成命令失败。
 
-read_report(source) 显式读取旧 JSON 或完整的新评测运行目录，不寻找“最新”。export_public(source, destination) 按原白名单排他写新文件，仍可能含 predicted_sql，分享前要检查；不会上传。
+`run_graph` 的 `repeats` 让同一配置完整跑题集多遍。每遍沿用 `workers` 并发，完成后再开始下一遍。报告按遍次和题集顺序保存，冻结与非冻结题分别汇总。`pass^k` 只对非冻结题按题集位置配对各遍，严格和内容两个口径分别统计每遍均匹配的题数。
+
+`agentic` 和 `retrieval` 都使用同一题集提供的 Scope 与 Relevant Set。`agentic` 评测从图的消息与工具回调读取逐次检索轨迹，记录调用次数、首次拿全表的时机和失败类别。从评测入口调用时，`retrieval` 整批共用检索客户端，`agentic` 走查询图工具的默认检索入口。
+
+`read_report(source)` 显式读取旧 JSON 或指定的完整评测运行目录。`export_public(source, destination)` 按白名单写入新文件。`agentic` 的 `predicted_sql` 和 `searches` 保存在私有报告，公开导出保留检索计数和汇总。其他来源的公开报告可能含 `predicted_sql`，分享前要检查。
 
 BIRD 的 fetch/import/select/freeze/prepare 逻辑归 evaluation/datasets；命令层只适配参数。搬迁没有重新下载、选题或冻结正式数据。
 
