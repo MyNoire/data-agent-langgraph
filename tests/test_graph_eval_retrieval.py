@@ -1,8 +1,11 @@
 """图评测的 retrieval 来源：检索配置进运行配置和报告，检索失败的题记下类别后继续。"""
 
 import json
+from threading import Barrier
 
+import httpx
 import pytest
+from openai import BadRequestError, InternalServerError
 
 from querypilot.evaluation.api import export_public, run_graph
 from querypilot.retrieval.api import KnowledgeRetrievalError, RetrievalResult
@@ -82,7 +85,62 @@ def test_retrieval_run_records_retrieval_config_and_the_versions_that_actually_r
     run_dir = next(path for path in settings.artifacts_dir.glob("runs/evaluation/*/*") if path.name == report["run_id"])
     public = export_public(run_dir, tmp_path / "public.json")
     assert {key: public[key] for key in (*expected, "retrieval")} == {**expected, "retrieval": report["retrieval"]}
+    record, = report["records"]
+    assert record["predicted_sql"] == MATCHING_SQL
+    assert (record["model_calls"], record["model_retries"], record["model_failures"]) == (1, 0, [])
+    assert "predicted_sql" not in public["records"][0]
+    assert "model_failures" not in public["records"][0]
     assert not [path for path in run_dir.rglob("*") if path.is_file() and "物品" in path.read_text(encoding="utf-8")]
+
+
+def test_old_fixed_retrieval_export_preserves_sql_without_retry_records(tmp_path):
+    source = tmp_path / "old.json"
+    source.write_text(json.dumps({"context_source": "retrieval", "records": [{"predicted_sql": MATCHING_SQL}]}),
+                      encoding="utf-8")
+    public = export_public(source, tmp_path / "public.json")
+    assert public["records"] == [{"predicted_sql": MATCHING_SQL}]
+
+
+def test_concurrent_repeats_keep_model_failures_private_and_separate(tmp_path, monkeypatch):
+    """第一遍一题耗尽、一题立即失败，第二遍各自恢复或直接成功，尝试序号从头计算。"""
+    cases, settings = _sample_run(tmp_path, _cases(2))
+    attempts = {"q1": 0, "q2": 0}
+    both_started = Barrier(2, timeout=10)
+
+    def generate(question, schema, evidence, settings):
+        attempts[question] += 1
+        n = attempts[question]
+        if n == 1:
+            both_started.wait()
+        if question == "q1" and n <= 4 or question == "q2" and n == 1:
+            status, error, code = ((503, InternalServerError, "server_error") if question == "q1"
+                                   else (400, BadRequestError, "invalid_parameter"))
+            response = httpx.Response(status, request=httpx.Request("POST", "https://model.example.test"),
+                                      headers={"x-request-id": f"private-{question}-{n}"})
+            raise error("private-response-body", response=response, body={"code": code})
+        return GeneratedSql(MATCHING_SQL)
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    report = run_graph(cases, settings, generator=generate, context_source="retrieval", workers=2, repeats=2,
+                       knowledge_scopes={"sample": SAMPLE_SCOPE}, relevant_tables={1: ["items"], 2: ["items"]},
+                       retriever=_fake_retriever([]), table_chunk_reader=_table_reader([]))
+
+    records = report["records"]
+    assert report["summary"]["total"] == 4
+    assert [r["outcome"] for r in records] == ["error", "error", "matched", "matched"]
+    assert [r["model_calls"] for r in records] == [1, 1, 1, 1]
+    assert [r["model_retries"] for r in records] == [2, 0, 1, 0]
+    assert [[(f["attempt"], f["request_id"]) for f in r["model_failures"]] for r in records] == [
+        [(1, "private-q1-1"), (2, "private-q1-2"), (3, "private-q1-3")],
+        [(1, "private-q2-1")], [(1, "private-q1-4")], [],
+    ]
+    assert all(f["node"] == "generate_sql" for r in records for f in r["model_failures"])
+    assert records[0]["error_type"] == "InternalServerError" and records[1]["error_type"] == "BadRequestError"
+    run_dir = next(settings.artifacts_dir.glob(f"runs/evaluation/*/{report['run_id']}"))
+    assert "private-response-body" not in (run_dir / "private/result.json").read_text(encoding="utf-8")
+    public = export_public(run_dir, tmp_path / "public.json")
+    for text in (json.dumps(public), (run_dir / "events.jsonl").read_text(encoding="utf-8")):
+        assert not any(value in text for value in ("private-", MATCHING_SQL, "q1", "q2"))
 
 
 def test_retrieval_failure_is_recorded_on_its_case_with_its_category_and_the_run_goes_on(tmp_path):

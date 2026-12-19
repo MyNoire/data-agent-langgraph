@@ -30,7 +30,54 @@ from querypilot.retrieval.api import (
     KnowledgeScope, RetrievalHit, RetrievalMethod, RetrievalRequest, RetrievalResult, hit_table,
     load_scope_chunks, load_table_chunks, retrieve_knowledge,
 )
-from .models import SearchRecord
+from .models import ModelFailure, SearchRecord
+
+
+class _ModelAttempts(BaseCallbackHandler):
+    """每题独享一个观察器。模型节点成功返回后，下一次进入才算新的调用。"""
+
+    def __init__(self, node: str) -> None:
+        self.node = node
+        self.calls = 0
+        self.retries = 0
+        self.failures: list[ModelFailure] = []
+        self._attempt = 0
+        self._run_id = None
+
+    def on_chain_start(self, serialized, inputs, *, run_id, name=None, metadata=None, **kwargs) -> None:
+        if name != self.node or (metadata or {}).get("langgraph_node") != self.node:
+            return
+        self._run_id = run_id
+        if self._attempt == 0:
+            self.calls += 1
+        else:
+            self.retries += 1
+        self._attempt += 1
+
+    def on_chain_end(self, outputs, *, run_id, **kwargs) -> None:
+        if run_id == self._run_id:
+            self._attempt = 0
+            self._run_id = None
+
+    def on_chain_error(self, error, *, run_id, **kwargs) -> None:
+        if run_id != self._run_id:
+            return
+        failure: ModelFailure = {
+            "node": self.node, "model_call": self.calls, "attempt": self._attempt,
+            "error_type": type(error).__name__,
+        }
+        if isinstance(status := getattr(error, "status_code", None), int):
+            failure["http_status"] = status
+        if isinstance(code := getattr(error, "code", None), str):
+            failure["error_code"] = code
+        if isinstance(request_id := getattr(error, "request_id", None), str):
+            failure["request_id"] = request_id
+        self.failures.append(failure)
+
+    @property
+    def failed(self) -> bool:
+        """每次重试对应一次先前的失败。多出的一次失败表示模型最终没有恢复。"""
+        return len(self.failures) > self.retries
 
 
 @dataclass
@@ -51,7 +98,7 @@ class _CaseRun:
     error: Exception | None = None
     hit_tables: set[str] | None = None
     searches: list[SearchRecord] | None = None
-    model_calls: int = 0
+    model: _ModelAttempts | None = None
 
 
 class _ToolResults(BaseCallbackHandler):
@@ -97,22 +144,23 @@ def _read_search_messages(messages: list[AnyMessage], queries: dict[str, str | N
 
 
 def _run_case(graph, config, query_context: QueryContext, case: dict, settings: Settings, run_context,
-              *, agentic: bool) -> _CaseRun:
+              *, context_source: ContextSource) -> _CaseRun:
     """在工作线程里跑一道题：先走查询图，再执行金标准 SQL。题内的错误记在返回值里，不抛出。"""
+    agentic = context_source == "agentic"
     run = _CaseRun(started=time.monotonic(), searches=[] if agentic else None)
     database_id = case["db_id"]
     queries: dict[str, str | None] = {}
     replies: list[AIMessage] = []
     tool_results = _ToolResults()
-    if agentic:
-        config = {**config, "callbacks": [*config["callbacks"], tool_results]}
+    if context_source in ("retrieval", "agentic"):
+        run.model = _ModelAttempts(AGENT_MODEL_NODE if agentic else "generate_sql")
+        config = {**config, "callbacks": [*config["callbacks"], run.model]}
+        if agentic:
+            config["callbacks"].append(tool_results)
     try:
         answer: dict[str, object] = {}
         for part in graph.stream({"database_id": database_id, "question": case["question"]}, config=config,
-                                 context=query_context, stream_mode=["updates", "tasks"] if agentic else "updates",
-                                 version="v2"):
-            if part["type"] == "tasks" and part["data"]["name"] == AGENT_MODEL_NODE and "input" in part["data"]:
-                run.model_calls += 1
+                                 context=query_context, stream_mode="updates", version="v2"):
             if part["type"] != "updates":
                 continue
             for delta in part["data"].values():
@@ -140,9 +188,9 @@ def _run_case(graph, config, query_context: QueryContext, case: dict, settings: 
                 outcome = tool_results.by_call.get(call_id)
                 if outcome is not None:
                     run.searches.append(_search_record(query, outcome))
-    if agentic and run.token_usage is None and run.model_calls:
+    if agentic and run.token_usage is None and run.model and run.model.calls:
         # 有模型调用没有返回回复时，这一题的完整用量未知。
-        run.token_usage = total_chat_tokens(replies) if len(replies) == run.model_calls else (None, None)
+        run.token_usage = total_chat_tokens(replies) if len(replies) == run.model.calls else (None, None)
     run.finished = time.monotonic()
     return run
 
@@ -155,6 +203,10 @@ def _case_record(position: int, case: dict, run: _CaseRun, graph_run_id: str,
     固定检索按一次命中的表判断是否拿全。自主检索按逐次检索命中的并集判断，并记录首次拿全的时机。
     """
     record = new_case_record(position, case, evidence_used=False, graph_run_id=graph_run_id)
+    if run.model is not None:
+        record["model_calls"] = run.model.calls
+        record["model_retries"] = run.model.retries
+        record["model_failures"] = run.model.failures
     if run.searches is not None:
         tables: set[str] = set()
         required = set(relevant_tables or [])
@@ -166,7 +218,6 @@ def _case_record(position: int, case: dict, run: _CaseRun, graph_run_id: str,
                 break
         record["searches"] = run.searches
         record["search_count"] = len(run.searches)
-        record["model_calls"] = run.model_calls
         record["tables_complete"] = complete_at is not None
         record["complete_at_search"] = complete_at
     elif relevant_tables is not None:
@@ -181,7 +232,11 @@ def _case_record(position: int, case: dict, run: _CaseRun, graph_run_id: str,
     if run.error is not None:
         # 带类别的错误（检索、知识读取）记类别，否则记异常类名。
         record["error_type"] = getattr(run.error, "error_type", None) or type(run.error).__name__
-        record["error"] = f"{type(run.error).__name__}: {run.error}"
+        # 模型异常文本可能包含完整响应，失败详情只从 model_failures 读取。
+        if run.model is not None and run.model.failed:
+            record["error"] = type(run.error).__name__
+        else:
+            record["error"] = f"{type(run.error).__name__}: {run.error}"
     else:
         record["execution_match"] = strict_execution_match(run.result["rows"], run.gold_rows)
         record["content_match"] = content_match(run.result["rows"], run.gold_rows)
@@ -328,7 +383,7 @@ def run_graph(cases_path: Path, settings: Settings, *, generator: SqlGenerator =
                 question_id=case.get("question_id"), case_index=position + 1,
             )
             in_flight[pool.submit(_run_case, graph, config, query_context, case, settings, run_context,
-                                  agentic=context_source == "agentic")] = (position, case)
+                                  context_source=context_source)] = (position, case)
 
         for repeat in range(1, repeats + 1):
             waiting = enumerate(cases, start=(repeat - 1) * len(cases))

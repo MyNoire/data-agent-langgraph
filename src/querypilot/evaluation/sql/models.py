@@ -15,6 +15,18 @@ class SearchRecord(TypedDict):
     error_type: NotRequired[str]
 
 
+class ModelFailure(TypedDict):
+    """模型节点一次失败尝试的私有诊断，调用和尝试序号均从 1 开始。"""
+
+    node: str
+    model_call: int
+    attempt: int
+    error_type: str
+    http_status: NotRequired[int]
+    error_code: NotRequired[str]
+    request_id: NotRequired[str]
+
+
 class CaseRecord(TypedDict):
     """一题的原始评测记录；SQL、问题和错误详情只写入非公开结果。"""
 
@@ -40,6 +52,8 @@ class CaseRecord(TypedDict):
     tables_complete: NotRequired[bool]
     search_count: NotRequired[int]
     model_calls: NotRequired[int]
+    model_retries: NotRequired[int]
+    model_failures: NotRequired[list[ModelFailure]]
     complete_at_search: NotRequired[int | None]
     searches: NotRequired[list[SearchRecord]]
 

@@ -133,15 +133,18 @@ def _validate_run_report(raw: dict) -> None:
 
 
 def export_public(source: Path, destination: Path) -> dict:
-    """按原字段白名单导出，返回导出数据；目标已存在时拒绝覆盖。
+    """按字段白名单导出，返回导出数据；目标已存在时拒绝覆盖。
 
     参数：source 是显式报告位置，destination 是新文件。
-    副作用：新建父目录及结果文件，直接生成与固定检索的导出可能包含 predicted_sql。
+    副作用：新建父目录及结果文件，直接生成和没有重试记录的固定检索报告可能导出 predicted_sql。
     """
     raw = read_report(source)
     public = {key: raw[key] for key in TOP_LEVEL if key in raw}
     agentic = raw.get("context_source") == "agentic"
-    fields = tuple(key for key in RECORD if key != "predicted_sql") if agentic else RECORD
+    hide_sql = agentic or (
+        raw.get("context_source") == "retrieval" and any("model_retries" in row for row in raw["records"])
+    )
+    fields = tuple(key for key in RECORD if key != "predicted_sql") if hide_sql else RECORD
     records = [{key: record[key] for key in fields if key in record} for record in raw["records"]]
     public["records"] = records
     repeats = raw.get("repeats")

@@ -3,8 +3,10 @@
 import json
 from shutil import copyfile
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage
+from openai import APITimeoutError, BadRequestError
 
 from querypilot.databases.api import DatabaseRegistry
 from querypilot.evaluation.api import export_public, run_graph
@@ -44,6 +46,61 @@ def _run(cases, settings, model, relevant_tables, *, retriever=_retrieve, scopes
         knowledge_scopes=scopes or {"shop": SHOP_SCOPE}, relevant_tables=relevant_tables, retriever=retriever,
         table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE, "customers": CUSTOMERS_TABLE}),
     )
+
+
+def test_agentic_report_separates_retry_from_model_calls_and_searches(tmp_path, monkeypatch):
+    """第二次模型调用先失败后恢复，一道题仍只记一次检索和两次模型调用。"""
+    class RecoveringModel(ScriptedChatModel):
+        def invoke(self, messages):
+            if len(self.calls) == 1:
+                self.calls.append(list(messages))
+                response = httpx.Response(400, request=httpx.Request("POST", "https://model.example.test"),
+                                          headers={"x-request-id": "req-private"})
+                raise BadRequestError("private-response", response=response, body={"code": "bad_response_status_code"})
+            return super().invoke(messages)
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    model = RecoveringModel(_search(ORDER_QUERY), AIMessage(content=SQL))
+    report = _run(cases, settings, model, {1: ["orders"]})
+
+    record, = report["records"]
+    assert record["outcome"] == "matched"
+    assert (record["search_count"], record["model_calls"], record["model_retries"]) == (1, 2, 1)
+    assert record["model_failures"] == [{
+        "node": "agent", "model_call": 2, "attempt": 1, "error_type": "BadRequestError",
+        "http_status": 400, "error_code": "bad_response_status_code", "request_id": "req-private",
+    }]
+    run_dir = next(settings.artifacts_dir.glob(f"runs/evaluation/*/{report['run_id']}"))
+    private = (run_dir / "private/result.json").read_text(encoding="utf-8")
+    assert "req-private" in private and "private-response" not in private
+    public = export_public(run_dir, tmp_path / "public.json")
+    assert "model_failures" not in public["records"][0]
+    for text in (json.dumps(public), (run_dir / "events.jsonl").read_text(encoding="utf-8")):
+        assert not any(value in text for value in ("req-private", "private-response", ORDER_QUERY, SQL, "Case 1"))
+
+
+def test_agentic_timeouts_keep_search_and_restart_attempt_numbers_after_tools(tmp_path, monkeypatch):
+    """首轮超时后恢复并检索，下一轮超时耗尽。已完成的检索仍只记一次。"""
+    class TimingOutModel(ScriptedChatModel):
+        def invoke(self, messages):
+            self.calls.append(list(messages))
+            if len(self.calls) == 2:
+                return _search(ORDER_QUERY)
+            raise APITimeoutError(request=httpx.Request("POST", "https://model.example.test"))
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    report = _run(cases, settings, TimingOutModel(), {1: ["orders"]})
+
+    record, = report["records"]
+    assert record["error_type"] == "APITimeoutError"
+    assert record["searches"] == [{"query": ORDER_QUERY, "tables": ["orders"]}]
+    assert (record["search_count"], record["model_calls"], record["model_retries"]) == (1, 2, 3)
+    assert record["model_failures"] == [
+        {"node": "agent", "model_call": call, "attempt": attempt, "error_type": "APITimeoutError"}
+        for call, attempt in [(1, 1), (2, 1), (2, 2), (2, 3)]
+    ]
 
 
 def test_agentic_report_records_when_successive_searches_first_cover_all_tables(tmp_path):
@@ -217,6 +274,10 @@ def test_agentic_run_counts_a_model_call_that_raises_before_returning_a_reply(tm
 
     record, = report["records"]
     assert (record["error_type"], record["model_calls"], record["search_count"]) == ("ConnectionError", 1, 0)
+    assert record["model_retries"] == 0
+    assert record["model_failures"] == [
+        {"node": "agent", "model_call": 1, "attempt": 1, "error_type": "ConnectionError"},
+    ]
     assert record["prompt_tokens"] is None and record["completion_tokens"] is None
 
 
