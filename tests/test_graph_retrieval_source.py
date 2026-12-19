@@ -2,15 +2,18 @@
 
 from hashlib import sha256
 
+import httpx
 import pytest
+from openai import APIStatusError, APITimeoutError
 
 from querypilot.querying.api import QueryContext, build_query_graph
 from querypilot.retrieval.api import (
     KnowledgeRetrievalError, KnowledgeScope, RetrievalHit, RetrievalRequest, RetrievalResult,
 )
+from querypilot.sql_generation.api import GeneratedSql
 
 from test_graph_context_source import _recording_generator, _shop
-from test_graph_knowledge_source import ORDERS_FK0, ORDERS_TABLE, ORDERS_TOTAL, SHOP_SCOPE, _hit
+from test_graph_knowledge_source import ORDERS_FK0, ORDERS_TABLE, ORDERS_TOTAL, SHOP_CHUNKS, SHOP_SCOPE, _hit
 
 QUESTION = "List order totals"
 
@@ -73,6 +76,104 @@ def test_retrieval_source_gives_the_model_only_the_tables_its_hits_belong_to(tmp
   列 "total" REAL: 订单金额，单位为元
   关系 "orders"."customer_id" → "customers"."id": 订单属于该客户。''']
     assert output["result"]["rows"] == [[10.0], [25.5]]
+
+
+def test_fixed_retrieval_reuses_context_after_model_timeout(tmp_path, monkeypatch):
+    """生成 SQL 首次超时后，沿用已组装的上下文重试，检索与读表各执行一次。"""
+    requests, reads, inputs = [], [], []
+
+    def generate(question, schema, evidence, settings):
+        inputs.append((question, schema, evidence))
+        if len(inputs) == 1:
+            raise APITimeoutError(request=httpx.Request("POST", "https://model.example.test/v1/chat/completions"))
+        return GeneratedSql("SELECT total FROM orders ORDER BY id")
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    graph = build_query_graph(
+        _shop(tmp_path), context_source="retrieval", generator=generate,
+        retriever=_recording_retriever(requests, ORDERS_HITS),
+        table_chunk_reader=_recording_table_reader(reads, {"orders": ORDERS_TABLE}),
+    )
+    output = graph.invoke({"database_id": "shop", "question": QUESTION},
+                          context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+    first, retried = inputs
+    assert first == retried
+    question, schema, evidence = retried
+    assert question == QUESTION and evidence == ""
+    assert '表 "orders"' in schema
+    assert [request.query for request in requests] == [QUESTION]
+    assert reads == [(SHOP_SCOPE, ["orders"])]
+    assert output["result"]["rows"] == [[10.0], [25.5]]
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "expected_attempts"),
+    [
+        (400, "bad_response_status_code", 3),
+        (400, "invalid_parameter", 1),
+        (429, "rate_limit_exceeded", 3),
+        (429, "insufficient_quota", 1),
+        (503, "server_error", 3),
+    ],
+)
+def test_fixed_retrieval_limits_http_attempts_on_service_failure(tmp_path, monkeypatch, status, code, expected_attempts):
+    """固定检索的默认生成器只由图层重试，额度耗尽或参数错误时只发一次请求。"""
+    requests = []
+
+    def respond(client, request, **kwargs):
+        requests.append(request)
+        return httpx.Response(
+            status, request=request, headers={"x-request-id": f"req-{len(requests)}"},
+            json={"error": {"code": code, "message": "Model request failed"}},
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    settings = _shop(tmp_path).model_copy(update={
+        "model_base_url": "https://model.example.test/v1", "model_api_key": "test-key", "model_name": "test-model",
+    })
+    graph = build_query_graph(
+        settings, context_source="retrieval",
+        retriever=_recording_retriever([], ORDERS_HITS),
+        table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}),
+    )
+    with pytest.raises(APIStatusError) as caught:
+        graph.invoke({"database_id": "shop", "question": QUESTION},
+                     context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+    assert len(requests) == expected_attempts
+    assert all(request.url.path == "/v1/chat/completions" for request in requests)
+    assert caught.value.request_id == f"req-{expected_attempts}"
+    assert caught.value.code == code
+
+
+@pytest.mark.parametrize("source", ["schema", "ddl", "knowledge"])
+def test_other_sources_keep_sdk_retries_only(tmp_path, monkeypatch, source):
+    """SDK 会重试首次 503，随后收到的特定 400 不触发图层重试。"""
+    attempts = 0
+
+    def respond(client, request, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, request=request, json={"error": {"message": "Service unavailable"}})
+        return httpx.Response(400, request=request, json={
+            "error": {"code": "bad_response_status_code", "message": "Model request failed"},
+        })
+
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    settings = _shop(tmp_path).model_copy(update={
+        "model_base_url": "https://model.example.test/v1", "model_api_key": "test-key", "model_name": "test-model",
+    })
+    graph = build_query_graph(settings, context_source=source, knowledge_reader=lambda scope: SHOP_CHUNKS)
+    with pytest.raises(APIStatusError) as caught:
+        graph.invoke({"database_id": "shop", "question": QUESTION},
+                     context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+    assert caught.value.code == "bad_response_status_code"
+    assert attempts == 2
 
 
 def test_retrieval_config_can_be_changed_when_the_graph_is_compiled(tmp_path):

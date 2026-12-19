@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from openai import OpenAI
+from openai import DEFAULT_MAX_RETRIES, OpenAI
 from querypilot.runtime.api import Settings
 
 PROMPT_VERSION = "direct-v2"
@@ -45,7 +45,8 @@ def strip_sql_fence(text: str) -> str:
     return text.strip().removeprefix("```sql").removesuffix("```").strip()
 
 
-def generate_sql(question: str, schema: str, evidence: str, settings: Settings) -> GeneratedSql:
+def generate_sql(question: str, schema: str, evidence: str, settings: Settings, *,
+                 max_retries: int = DEFAULT_MAX_RETRIES) -> GeneratedSql:
     """调用 OpenAI-compatible 服务生成候选 SQL。
 
     参数:
@@ -53,12 +54,14 @@ def generate_sql(question: str, schema: str, evidence: str, settings: Settings) 
         schema: 当前数据库的表列说明文本。
         evidence: 可选业务证据；生产路径和无证据基线传空字符串。
         settings: 模型地址、名称、密钥和可选温度配置。
+        max_retries: SDK 重试次数。由图节点负责重试时传 0，其他调用沿用 SDK 默认值。
     返回:
         GeneratedSql：去掉首尾 Markdown SQL 代码围栏后的模型输出文本，以及接口报告的 token 用量。
     异常:
         模型服务或网络失败时向上抛出 OpenAI 客户端异常。
     """
-    client = OpenAI(base_url=settings.model_base_url, api_key=settings.model_api_key, timeout=60)
+    client = OpenAI(base_url=settings.model_base_url, api_key=settings.model_api_key, timeout=60,
+                    max_retries=max_retries)
     request = {
         "model": settings.model_name,
         "messages": [{"role": "user", "content": direct_prompt(question, schema, evidence)}],

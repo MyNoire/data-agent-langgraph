@@ -7,6 +7,7 @@ schema、ddl、knowledge、retrieval 是线性的，没有条件边；agentic �
 
 from collections.abc import Callable
 from dataclasses import asdict
+from functools import partial
 from typing import Any, Literal, NoReturn
 
 import langsmith
@@ -251,7 +252,7 @@ def build_query_graph(
             状态增量：generated_sql 候选语句，以及模型接口报告的 prompt_tokens 和
             completion_tokens（接口没有返回用量时为 None）。
         异常:
-            模型调用失败时向上抛出适配器异常，本阶段不重试。
+            模型调用失败时向上抛出适配器异常，固定检索由图节点处理可重试错误。
         """
         generated = generator(state["question"], state["schema"], "", settings)
         return {"generated_sql": generated.sql, "prompt_tokens": generated.prompt_tokens,
@@ -336,16 +337,14 @@ def build_query_graph(
     if small_to_big and context_source != "retrieval":
         raise ValueError(f"small_to_big only applies to context_source 'retrieval', got {context_source!r}")
     builder = StateGraph(QueryState, input_schema=QueryInput, output_schema=QueryOutput, context_schema=QueryContext)
+    model_retry_policy = RetryPolicy(max_attempts=3, initial_interval=1.0, backoff_factor=2.0, jitter=True, retry_on=is_retryable_model_error,)
     if context_source == "agentic":
         search_tool = build_retrieval_tool(retriever=retriever, table_chunk_reader=table_chunk_reader)
         agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
         builder.add_node("load_schema", start_agent)
         builder.add_node(
             AGENT_MODEL_NODE, call_model,
-            retry_policy=RetryPolicy(
-                max_attempts=3, initial_interval=1.0, backoff_factor=2.0,
-                jitter=True, retry_on=is_retryable_model_error,
-            ),
+            retry_policy=model_retry_policy,
         )
         builder.add_node("tools", ToolNode([search_tool]))
         builder.add_node("fail_retrieval", fail_retrieval)
@@ -355,8 +354,21 @@ def build_query_graph(
         builder.add_edge("load_schema", AGENT_MODEL_NODE)
         builder.add_sequence([("take_sql", take_sql), ("validate_sql", validate), ("execute_sql", execute)])
     else:
-        builder.add_sequence(prefix[context_source]
-                             + [("generate_sql", generate), ("validate_sql", validate), ("execute_sql", execute)])
+        # 仅固定检索的默认客户端交由图层重试，注入的生成器仍按四参数调用。
+        if context_source == "retrieval" and generator is generate_sql:
+            generator = partial(generate_sql, max_retries=0)
+        nodes = prefix[context_source]
+        builder.add_sequence(nodes)
+        builder.add_node(
+            "generate_sql", generate,
+            retry_policy=model_retry_policy if context_source == "retrieval" else None,
+        )
+        builder.add_sequence([
+            ("validate_sql", validate),
+            ("execute_sql", execute),
+        ])
+        builder.add_edge(nodes[-1][0], "generate_sql")
+        builder.add_edge("generate_sql", "validate_sql")
     builder.add_edge(START, "load_schema")
     builder.add_edge("execute_sql", END)
     return builder.compile(name="querypilot_single")

@@ -45,7 +45,7 @@ tests/architecture/test_module_boundaries.py 检查方向、跨模块私有访�
 
 `agentic` 通过 `load_schema → agent ⇄ tools` 让模型自主检索，再经 `take_sql → validate_sql → execute_sql` 清理围栏、校验 SQLite AST 并只读执行。模型首轮只看到问题和系统提示，Knowledge Scope 经 `QueryContext` 传给工具。按各轮模型回复汇总 token，用量缺失的项目记为空。图输出为 `sql` 和 `result`。
 
-自主检索的聊天客户端关闭 SDK 重试。每次进入 `agent` 节点，LangGraph 用 `sql_generation.api.is_retryable_model_error` 判断是否重试。连接失败、超时、5xx、错误码为 `bad_response_status_code` 的 400 和错误码为 `rate_limit_exceeded` 的 429 最多尝试 3 次（含首次）。重试沿用已有消息，不重复检索。次数耗尽后抛出最后一次异常。
+固定检索的 `generate_sql` 节点和自主检索的 `agent` 节点共用 LangGraph 重试策略，两者的默认模型客户端都关闭 SDK 重试。每次进入节点，`sql_generation.api.is_retryable_model_error` 负责判断是否重试。连接失败、超时、5xx、错误码为 `bad_response_status_code` 的 400 和错误码为 `rate_limit_exceeded` 的 429 最多尝试 3 次（含首次）。重试沿用已组装的上下文或消息，不重复检索。次数耗尽后抛出最后一次异常。图外直接评测和 `schema`、`ddl`、`knowledge` 来源沿用 SDK 默认重试。
 
 每次查询最多调用 `search_knowledge` 5 次（`RETRIEVAL_CALL_LIMIT`），同一批里的调用逐个计数。新一批会超过上限时，图在执行工具前抛出 `AgentLimitError("retrieval_limit")`。如果本批结果中有不可重试的失败，图按消息顺序取第一个，沿用 `SearchOutcome` 的类别和原因抛出 `KnowledgeRetrievalError`。`input_error`、`no_match` 和框架返回的参数错误可以反馈给模型改写查询。
 
