@@ -1,9 +1,14 @@
 """用脚本化假模型、假检索与临时 SQLite 验证自主检索查询图的契约。"""
 
+import json
+
+import httpx
 import langsmith
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_openai import ChatOpenAI
 from langsmith.utils import get_env_var, tracing_is_enabled
+from openai import APIStatusError
 
 from querypilot.databases.api import SqlRejected
 from querypilot.querying.api import AgentLimitError, QueryContext, build_query_graph
@@ -73,6 +78,158 @@ def test_the_model_searches_once_then_its_sql_is_checked_and_executed(tmp_path):
     assert set(output) == {"sql", "result"}
     assert output["sql"].startswith("SELECT total FROM orders ORDER BY id")
     assert output["result"]["rows"] == [[10.0], [25.5]]
+
+
+def test_agent_retries_temporary_400_with_the_same_search_result(tmp_path, monkeypatch):
+    """检索后模型服务短暂不可用，重试沿用同一份工具结果，检索只执行一次。"""
+    requests, inputs = [], []
+    responses = iter([
+        httpx.Response(200, json={"id": "resp_1", "output": [{
+            "type": "function_call", "id": "fc_1", "call_id": "call-1",
+            "name": "search_knowledge", "arguments": '{"query":"order totals"}',
+        }]}),
+        httpx.Response(400, json={"error": {
+            "type": "bad_response_status_code", "code": "bad_response_status_code",
+            "message": "服务暂时不可用，请稍后重试",
+        }}),
+        httpx.Response(200, json={"id": "resp_2", "output": [{
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "SELECT total FROM orders ORDER BY id", "annotations": []}],
+        }]}),
+    ])
+
+    def respond(request):
+        inputs.append(json.loads(request.content)["input"])
+        return next(responses)
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="test-model", api_key="test-key", base_url="https://model.example.test/v1",
+                           use_responses_api=True, http_client=client, max_retries=0)
+        graph = build_query_graph(_shop(tmp_path), context_source="agentic", chat_model=model,
+                                  retriever=_recording_retriever(requests, ORDERS_HITS),
+                                  table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}))
+
+        output = graph.invoke({"database_id": "shop", "question": QUESTION}, context=_context())
+
+    _, failed, retried = inputs
+    assert retried == failed
+    result, = [item for item in retried if item["type"] == "function_call_output"]
+    assert result["call_id"] == "call-1"
+    assert '表 "orders"' in result["output"]
+    assert [request.query for request in requests] == ["order totals"]
+    assert output["result"]["rows"] == [[10.0], [25.5]]
+
+
+def test_agent_recovers_on_third_attempt_after_connection_failure_and_timeout(tmp_path, monkeypatch):
+    """首次连接失败，第二次读取超时，第三次模型响应成功，输入保持不变。"""
+    inputs = []
+
+    def respond(request):
+        inputs.append(json.loads(request.content)["input"])
+        if len(inputs) == 1:
+            raise httpx.ConnectError("connection failed", request=request)
+        if len(inputs) == 2:
+            raise httpx.ReadTimeout("read timed out", request=request)
+        return httpx.Response(200, json={"id": "resp_1", "output": [{
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "SELECT name FROM customers", "annotations": []}],
+        }]})
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="test-model", api_key="test-key", base_url="https://model.example.test/v1",
+                           use_responses_api=True, http_client=client, max_retries=0)
+        graph = build_query_graph(_shop(tmp_path), context_source="agentic", chat_model=model)
+        output = graph.invoke({"database_id": "shop", "question": "List customer names"}, context=_context())
+
+    first, second, third = inputs
+    assert first == second == third
+    assert output["result"]["rows"] == [["Ada"]]
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "expected_attempts"),
+    [
+        (400, "bad_response_status_code", 3),
+        (400, "invalid_parameter", 1),
+        (400, None, 1),
+        (401, "invalid_api_key", 1),
+        (403, "permission_denied", 1),
+        (429, "rate_limit_exceeded", 3),
+        (429, "insufficient_quota", 1),
+        (429, "unknown_error", 1),
+        (429, None, 1),
+        (503, "server_error", 3),
+    ],
+)
+def test_agent_propagates_last_error_after_allowed_attempts(tmp_path, monkeypatch, status, code, expected_attempts):
+    """可恢复的服务错误最多尝试三次，其他错误立即退出，调用方收到最后一次异常。"""
+    attempts = 0
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        error = {"message": "Model request failed"}
+        if code is not None:
+            error["code"] = code
+        return httpx.Response(
+            status, headers={"x-request-id": f"req-{attempts}"},
+            json={"error": error},
+        )
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="test-model", api_key="test-key", base_url="https://model.example.test/v1",
+                           use_responses_api=True, http_client=client, max_retries=0)
+        graph = build_query_graph(_shop(tmp_path), context_source="agentic", chat_model=model)
+        with pytest.raises(APIStatusError) as caught:
+            graph.invoke({"database_id": "shop", "question": QUESTION}, context=_context())
+
+    assert attempts == expected_attempts
+    assert caught.value.request_id == f"req-{expected_attempts}"
+    assert caught.value.code == code
+
+
+def test_agent_propagates_programming_error_without_retry(tmp_path, monkeypatch):
+    """模型适配代码自身的异常首次就向调用方传播。"""
+    class BrokenModel(ScriptedChatModel):
+        def invoke(self, messages):
+            self.calls.append(list(messages))
+            raise TypeError("invalid model input")
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    model = BrokenModel()
+    graph = build_query_graph(_shop(tmp_path), context_source="agentic", chat_model=model)
+    with pytest.raises(TypeError, match="invalid model input"):
+        graph.invoke({"database_id": "shop", "question": QUESTION}, context=_context())
+
+    assert len(model.calls) == 1
+
+
+def test_unsafe_sql_after_model_recovery_is_rejected_without_another_call(tmp_path, monkeypatch):
+    """服务恢复后给出的写操作仍被 SQL 校验拒绝，拒绝后不再请求模型。"""
+    attempts = 0
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": {"message": "Service unavailable"}})
+        return httpx.Response(200, json={"id": "resp_1", "output": [{
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "DELETE FROM orders", "annotations": []}],
+        }]})
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="test-model", api_key="test-key", base_url="https://model.example.test/v1",
+                           use_responses_api=True, http_client=client, max_retries=0)
+        graph = build_query_graph(_shop(tmp_path), context_source="agentic", chat_model=model)
+        with pytest.raises(SqlRejected):
+            graph.invoke({"database_id": "shop", "question": QUESTION}, context=_context())
+
+    assert attempts == 2
 
 
 def test_the_model_can_submit_sql_without_searching(tmp_path):

@@ -16,7 +16,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
-from langgraph.types import Send
+from langgraph.types import RetryPolicy, Send
 
 from querypilot.databases.api import execute_sql, format_schema, get_schema, get_table_ddl, validate_sql
 from querypilot.retrieval.api import (
@@ -25,7 +25,8 @@ from querypilot.retrieval.api import (
 )
 from querypilot.runtime.api import Settings
 from querypilot.sql_generation.api import (
-    AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql, strip_sql_fence, total_chat_tokens,
+    AGENT_SYSTEM_PROMPT, SqlGenerator, build_chat_model, generate_sql, is_retryable_model_error,
+    strip_sql_fence, total_chat_tokens,
 )
 
 from ._context import (
@@ -299,7 +300,7 @@ def build_query_graph(
         """把系统提示和到目前为止的对话交给绑定了检索 tool 的模型，追加它的回复。
 
         异常:
-            模型调用失败时向上抛出客户端异常，不重试。
+            模型调用失败时向上抛出客户端异常，由节点的重试策略决定是否重试。
         """
         return {"messages": [agent_model.invoke([SystemMessage(AGENT_SYSTEM_PROMPT), *state["messages"]])]}
 
@@ -338,12 +339,20 @@ def build_query_graph(
     if context_source == "agentic":
         search_tool = build_retrieval_tool(retriever=retriever, table_chunk_reader=table_chunk_reader)
         agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
-        builder.add_sequence([("load_schema", start_agent), (AGENT_MODEL_NODE, call_model)])
+        builder.add_node("load_schema", start_agent)
+        builder.add_node(
+            AGENT_MODEL_NODE, call_model,
+            retry_policy=RetryPolicy(
+                max_attempts=3, initial_interval=1.0, backoff_factor=2.0,
+                jitter=True, retry_on=is_retryable_model_error,
+            ),
+        )
         builder.add_node("tools", ToolNode([search_tool]))
         builder.add_node("fail_retrieval", fail_retrieval)
         builder.add_node("fail_retrieval_limit", fail_retrieval_limit)
         builder.add_conditional_edges(AGENT_MODEL_NODE, route_after_agent, ["tools", "take_sql", "fail_retrieval_limit"])
         builder.add_conditional_edges("tools", route_after_tools, [AGENT_MODEL_NODE, "fail_retrieval"])
+        builder.add_edge("load_schema", AGENT_MODEL_NODE)
         builder.add_sequence([("take_sql", take_sql), ("validate_sql", validate), ("execute_sql", execute)])
     else:
         builder.add_sequence(prefix[context_source]
