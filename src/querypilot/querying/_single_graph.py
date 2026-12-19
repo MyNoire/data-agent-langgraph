@@ -337,7 +337,9 @@ def build_query_graph(
     if small_to_big and context_source != "retrieval":
         raise ValueError(f"small_to_big only applies to context_source 'retrieval', got {context_source!r}")
     builder = StateGraph(QueryState, input_schema=QueryInput, output_schema=QueryOutput, context_schema=QueryContext)
-    model_retry_policy = RetryPolicy(
+    # 固定检索和自主检索由 LangGraph 重试模型节点，默认客户端关闭 SDK 重试，避免叠加。
+    # 可恢复的模型异常由 sql_generation 模块判定。
+    model_node_retry_policy = RetryPolicy(
         max_attempts=3, initial_interval=1.0, backoff_factor=2.0,
         jitter=True, retry_on=is_retryable_model_error,
     )
@@ -345,7 +347,7 @@ def build_query_graph(
         search_tool = build_retrieval_tool(retriever=retriever, table_chunk_reader=table_chunk_reader)
         agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
         builder.add_node("load_schema", start_agent)
-        builder.add_node(AGENT_MODEL_NODE, call_model, retry_policy=model_retry_policy)
+        builder.add_node(AGENT_MODEL_NODE, call_model, retry_policy=model_node_retry_policy)
         builder.add_node("tools", ToolNode([search_tool]))
         builder.add_node("fail_retrieval", fail_retrieval)
         builder.add_node("fail_retrieval_limit", fail_retrieval_limit)
@@ -361,7 +363,7 @@ def build_query_graph(
         builder.add_sequence(nodes)
         builder.add_node(
             "generate_sql", generate,
-            retry_policy=model_retry_policy if context_source == "retrieval" else None,
+            retry_policy=model_node_retry_policy if context_source == "retrieval" else None,
         )
         builder.add_sequence([
             ("validate_sql", validate),
