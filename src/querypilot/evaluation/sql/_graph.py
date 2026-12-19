@@ -66,11 +66,16 @@ class _ModelAttempts(BaseCallbackHandler):
             "node": self.node, "model_call": self.calls, "attempt": self._attempt,
             "error_type": type(error).__name__,
         }
-        if isinstance(status := getattr(error, "status_code", None), int):
+        # 部分客户端只在 response 上保留 HTTP 元数据，不读取响应正文。
+        response = getattr(error, "response", None)
+        status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
+        if type(status) is int:
             failure["http_status"] = status
-        if isinstance(code := getattr(error, "code", None), str):
-            failure["error_code"] = code
-        if isinstance(request_id := getattr(error, "request_id", None), str):
+        code = getattr(error, "code", None)
+        if isinstance(code, str) or type(code) is int:
+            failure["error_code"] = str(code)
+        request_id = getattr(error, "request_id", None) or getattr(response, "headers", {}).get("x-request-id")
+        if isinstance(request_id, str):
             failure["request_id"] = request_id
         self.failures.append(failure)
 

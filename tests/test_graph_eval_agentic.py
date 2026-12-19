@@ -103,6 +103,22 @@ def test_agentic_timeouts_keep_search_and_restart_attempt_numbers_after_tools(tm
     ]
 
 
+def test_agentic_error_can_supply_status_and_request_id_on_response_only(tmp_path):
+    """客户端只在异常的响应对象中提供元数据时，保留状态和请求 ID。"""
+    class RejectedModel(ScriptedChatModel):
+        def invoke(self, messages):
+            response = httpx.Response(403, request=httpx.Request("POST", "https://model.example.test"),
+                                      headers={"x-request-id": "private-denied"})
+            response.raise_for_status()
+
+    cases, settings = _evaluation(tmp_path, [_case(1)])
+    record, = _run(cases, settings, RejectedModel(), {1: ["orders"]})["records"]
+    assert record["model_failures"] == [{
+        "node": "agent", "model_call": 1, "attempt": 1, "error_type": "HTTPStatusError",
+        "http_status": 403, "request_id": "private-denied",
+    }]
+
+
 def test_agentic_report_records_when_successive_searches_first_cover_all_tables(tmp_path):
     cases, settings = _evaluation(tmp_path, [_case(1)])
     model = ScriptedChatModel(_search(ORDER_QUERY), _search(CUSTOMER_QUERY, "call-2"), AIMessage(content=SQL))

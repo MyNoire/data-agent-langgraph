@@ -137,6 +137,14 @@ def _invoke_with_mock_http(tmp_path, monkeypatch, source, respond):
                         context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
 
 
+def _model_error_response(request, status, code, attempt):
+    """两种模型客户端接收同样的故障响应，每次尝试有独立的请求 ID。"""
+    error = {"message": "Model request failed"}
+    if code is not None:
+        error["code"] = code
+    return httpx.Response(status, request=request, headers={"x-request-id": f"req-{attempt}"}, json={"error": error})
+
+
 @pytest.mark.parametrize(("status", "code", "expected_attempts"), MODEL_ERROR_CASES)
 def test_fixed_retrieval_limits_http_attempts_on_service_failure(tmp_path, monkeypatch, status, code, expected_attempts):
     """固定检索的默认生成器只由图层重试，额度耗尽或参数错误时只发一次请求。"""
@@ -144,13 +152,7 @@ def test_fixed_retrieval_limits_http_attempts_on_service_failure(tmp_path, monke
 
     def respond(client, request, **kwargs):
         requests.append(request)
-        error = {"message": "Model request failed"}
-        if code is not None:
-            error["code"] = code
-        return httpx.Response(
-            status, request=request, headers={"x-request-id": f"req-{len(requests)}"},
-            json={"error": error},
-        )
+        return _model_error_response(request, status, code, len(requests))
 
     with pytest.raises(APIStatusError) as caught:
         _invoke_with_mock_http(tmp_path, monkeypatch, "retrieval", respond)

@@ -17,7 +17,7 @@ from querypilot.retrieval.api import KnowledgeRetrievalError
 from test_graph_context_source import _shop
 from test_graph_knowledge_source import ORDERS_TABLE, SHOP_SCOPE
 from test_graph_retrieval_source import (
-    MODEL_ERROR_CASES, ORDERS_HITS, _recording_retriever, _recording_table_reader, _result,
+    MODEL_ERROR_CASES, ORDERS_HITS, _model_error_response, _recording_retriever, _recording_table_reader, _result,
 )
 
 QUESTION = "List order totals"
@@ -160,13 +160,7 @@ def test_agent_propagates_last_error_after_allowed_attempts(tmp_path, monkeypatc
     def respond(request):
         nonlocal attempts
         attempts += 1
-        error = {"message": "Model request failed"}
-        if code is not None:
-            error["code"] = code
-        return httpx.Response(
-            status, headers={"x-request-id": f"req-{attempts}"},
-            json={"error": error},
-        )
+        return _model_error_response(request, status, code, attempts)
 
     with pytest.raises(APIStatusError) as caught:
         _invoke_with_mock_http(tmp_path, monkeypatch, respond)

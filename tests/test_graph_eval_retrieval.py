@@ -114,7 +114,7 @@ def test_concurrent_repeats_keep_model_failures_private_and_separate(tmp_path, m
             both_started.wait()
         if question == "q1" and n <= 4 or question == "q2" and n == 1:
             status, error, code = ((503, InternalServerError, "server_error") if question == "q1"
-                                   else (400, BadRequestError, "invalid_parameter"))
+                                   else (400, BadRequestError, 10001))
             response = httpx.Response(status, request=httpx.Request("POST", "https://model.example.test"),
                                       headers={"x-request-id": f"private-{question}-{n}"})
             raise error("private-response-body", response=response, body={"code": code})
@@ -136,6 +136,7 @@ def test_concurrent_repeats_keep_model_failures_private_and_separate(tmp_path, m
     ]
     assert all(f["node"] == "generate_sql" for r in records for f in r["model_failures"])
     assert records[0]["error_type"] == "InternalServerError" and records[1]["error_type"] == "BadRequestError"
+    assert records[1]["model_failures"][0]["error_code"] == "10001"
     run_dir = next(settings.artifacts_dir.glob(f"runs/evaluation/*/{report['run_id']}"))
     assert "private-response-body" not in (run_dir / "private/result.json").read_text(encoding="utf-8")
     public = export_public(run_dir, tmp_path / "public.json")
