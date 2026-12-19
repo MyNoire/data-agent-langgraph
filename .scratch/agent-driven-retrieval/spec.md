@@ -1,6 +1,8 @@
 # 模型自主检索
 
-Status: ready-for-agent
+Status: done
+
+2026-12-19 完成 7 张工单，实验结果、后续修复和已知限制见[工单 07](issues/07-comparison-run-and-docs.md#comments)。
 
 ## 问题
 
@@ -104,13 +106,13 @@ SQL 评测支持 `agentic`，新增轨迹指标，并且可以在一次运行里
 
 ### 图
 
-- 路径：`load_schema → agent ⇄ tools → take_sql → validate_sql → execute_sql`，另有两个失败出口。`load_schema` 只用来得出允许的表（这个库的全部表），它产出的 Schema 文本不交给模型。节点名可以在实现时微调，但职责按这里划分。
+- 主路径为 `load_schema → agent → take_sql → validate_sql → execute_sql`。模型请求检索时走 `agent → tools → agent` 循环，另有两个失败出口。`load_schema` 只用来得出允许的表（这个库的全部表），它产出的 Schema 文本不交给模型。节点名可以在实现时微调，但职责按这里划分。
 - 状态新增 `messages`（LangGraph 惯例，用 `add_messages` 合并），存放问题、模型消息和 tool 结果；系统提示在每次调用模型时加在最前面，不存进状态。输出模式不变，只有 `sql` 和 `result`。
 - 交出 SQL 的那一步把文本写进 `generated_sql`，把各次模型调用接口报告的 `prompt_tokens`、`completion_tokens` 分别求和（有任何一次没报告用量，该项记为空），后面的 `validate_sql`、`execute_sql` 和评测读取方式都不变。
 - **agent 之后的路由**：最后一条模型消息没有 tool 调用 → `take_sql`；有 tool 调用，且已执行的检索次数加上这批的个数超过 5 → 超限出口，抛出 `AgentLimitError("retrieval_limit")`，这批一个都不执行；否则 → `tools`。
 - **tools 之后的路由**：这一批 tool 结果里有不能重试的失败 → 失败出口，按消息顺序取第一个，抛出 `KnowledgeRetrievalError`，类别和原因沿用 tool 的结构化结果；否则 → 回到 agent。
 - 这两个路由函数由用户按乒乓 TDD 来写：Claude 先写失败的图级测试，用户写实现。
-- 检索次数按状态里已有的 tool 结果数计算，不另设计数字段。上限 5 写成一个常量，记进报告。
+- 检索次数按状态里已有的 tool 结果数计算，不另设计数字段。上限 5 写成一个常量，记进报告。本批的 `tool_calls` 和 `invalid_tool_calls` 一起检查额度。额度内，带 ID 的损坏调用按原 ID 收到一条 `input_error`，各占一次额度，合法调用照常执行。
 - `build_query_graph` 新增可注入的聊天模型参数，默认按配置构建真实模型；`agentic` 固定 `columns` 写法，和 small-to-big 一起使用时抛 `ValueError`。
 - `GRAPH_VERSION` 升到 `single-v3`，其他四种来源的行为不变。
 

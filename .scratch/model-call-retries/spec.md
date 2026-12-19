@@ -1,6 +1,8 @@
 # 模型调用有限重试
 
-Status: ready-for-agent
+Status: done
+
+2026-12-19 完成 3 张工单。两条检索路径通过本地模拟故障验证，未重跑付费实验。最终单元测试见[自主检索验收记录](../agent-driven-retrieval/issues/07-comparison-run-and-docs.md#comments)。
 
 ## 问题
 

@@ -31,3 +31,6 @@
 - 集成审查用本地消息解析器复现了一个待结对的路由边界。模型只返回参数 JSON 无法解析的工具调用时，`AIMessage` 只有 `invalid_tool_calls`，`route_after_agent` 会进入 `take_sql`。有效和无效的调用混在一条消息里时，`ToolNode` 只收到有效调用，下一次模型请求仍会带上两个调用 ID。应按规格的结对分工补图级测试，明确反馈和检索额度的行为。本轮模型服务的 HTTP 400 发生在模型回复之前。
 - 用本地假响应也复现了 token 用量边界。当响应只报告输入 token 时，ChatOpenAI 会把缺少的输出 token 规范化为 `0`，当前汇总沿用这个值。规格希望缺项为空。正式报告采用实际运行记录里的用量，现有记录无法核实是否遇到了这类部分响应。
 - 工程审查确认固定检索报告保存了实际 Embedding Profile、Rerank Profile 和检索版本，自主检索报告只保存策略配置。评测文档已说明这个追溯限制。逐次保存实际 Profile 涉及轨迹契约，需要单独对齐。
+- 2026-12-19 收尾复核。提交 `28f5f03` 已修复上述 `invalid_tool_calls` 路由和计数问题。图级回归测试覆盖同一回复同时包含损坏调用和 SQL、混合批次逐个反馈以及超限整批跳过。[模型调用有限重试](../../model-call-retries/spec.md) 的三张工单已完成。两项修复均以本地模拟验证，未重跑付费对比，原实验结论保持不变。
+- 用户确认暂缓处理客户端将缺失输出 token 补为零的问题，已写入[评测说明](../../../docs/evaluation/sql-evaluation.md#自主检索评测)。保留现有统计和历史报告。
+- 两份规格最终全量单元测试 `uv run --no-sync pytest tests --ignore=tests/integration -q -rs --tb=short -p no:cacheprovider`，771 项通过，1 项因系统不允许创建目录符号链接而跳过。未运行 PostgreSQL 集成测试。
