@@ -17,6 +17,20 @@ from test_graph_knowledge_source import ORDERS_FK0, ORDERS_TABLE, ORDERS_TOTAL, 
 
 QUESTION = "List order totals"
 
+# 固定检索和自主检索采用同一组 HTTP 状态码、错误码和预期请求次数。
+MODEL_ERROR_CASES = [
+    (400, "bad_response_status_code", 3),
+    (400, "invalid_parameter", 1),
+    (400, None, 1),
+    (401, "invalid_api_key", 1),
+    (403, "permission_denied", 1),
+    (429, "rate_limit_exceeded", 3),
+    (429, "insufficient_quota", 1),
+    (429, "unknown_error", 1),
+    (429, None, 1),
+    (503, "server_error", 3),
+]
+
 # 检索只命中 orders 的一列和一条关系；customers 一个 Hit 都没有。
 ORDERS_HITS = [
     _hit(1, ["column", "shop", "main", "orders", "total"], ORDERS_TOTAL, "orders", "total"),
@@ -107,40 +121,39 @@ def test_fixed_retrieval_reuses_context_after_model_timeout(tmp_path, monkeypatc
     assert output["result"]["rows"] == [[10.0], [25.5]]
 
 
-@pytest.mark.parametrize(
-    ("status", "code", "expected_attempts"),
-    [
-        (400, "bad_response_status_code", 3),
-        (400, "invalid_parameter", 1),
-        (429, "rate_limit_exceeded", 3),
-        (429, "insufficient_quota", 1),
-        (503, "server_error", 3),
-    ],
-)
-def test_fixed_retrieval_limits_http_attempts_on_service_failure(tmp_path, monkeypatch, status, code, expected_attempts):
-    """固定检索的默认生成器只由图层重试，额度耗尽或参数错误时只发一次请求。"""
-    requests = []
-
-    def respond(client, request, **kwargs):
-        requests.append(request)
-        return httpx.Response(
-            status, request=request, headers={"x-request-id": f"req-{len(requests)}"},
-            json={"error": {"code": code, "message": "Model request failed"}},
-        )
-
+def _invoke_with_mock_http(tmp_path, monkeypatch, source, respond):
+    """拦截默认生成器发出的 HTTP 请求，保留 SDK 的异常转换和重试行为。"""
     monkeypatch.setattr(httpx.Client, "send", respond)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
     settings = _shop(tmp_path).model_copy(update={
         "model_base_url": "https://model.example.test/v1", "model_api_key": "test-key", "model_name": "test-model",
     })
     graph = build_query_graph(
-        settings, context_source="retrieval",
+        settings, context_source=source, knowledge_reader=lambda scope: SHOP_CHUNKS,
         retriever=_recording_retriever([], ORDERS_HITS),
         table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}),
     )
+    return graph.invoke({"database_id": "shop", "question": QUESTION},
+                        context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+
+@pytest.mark.parametrize(("status", "code", "expected_attempts"), MODEL_ERROR_CASES)
+def test_fixed_retrieval_limits_http_attempts_on_service_failure(tmp_path, monkeypatch, status, code, expected_attempts):
+    """固定检索的默认生成器只由图层重试，额度耗尽或参数错误时只发一次请求。"""
+    requests = []
+
+    def respond(client, request, **kwargs):
+        requests.append(request)
+        error = {"message": "Model request failed"}
+        if code is not None:
+            error["code"] = code
+        return httpx.Response(
+            status, request=request, headers={"x-request-id": f"req-{len(requests)}"},
+            json={"error": error},
+        )
+
     with pytest.raises(APIStatusError) as caught:
-        graph.invoke({"database_id": "shop", "question": QUESTION},
-                     context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+        _invoke_with_mock_http(tmp_path, monkeypatch, "retrieval", respond)
 
     assert len(requests) == expected_attempts
     assert all(request.url.path == "/v1/chat/completions" for request in requests)
@@ -162,15 +175,8 @@ def test_other_sources_keep_sdk_retries_only(tmp_path, monkeypatch, source):
             "error": {"code": "bad_response_status_code", "message": "Model request failed"},
         })
 
-    monkeypatch.setattr(httpx.Client, "send", respond)
-    monkeypatch.setattr("time.sleep", lambda seconds: None)
-    settings = _shop(tmp_path).model_copy(update={
-        "model_base_url": "https://model.example.test/v1", "model_api_key": "test-key", "model_name": "test-model",
-    })
-    graph = build_query_graph(settings, context_source=source, knowledge_reader=lambda scope: SHOP_CHUNKS)
     with pytest.raises(APIStatusError) as caught:
-        graph.invoke({"database_id": "shop", "question": QUESTION},
-                     context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+        _invoke_with_mock_http(tmp_path, monkeypatch, source, respond)
 
     assert caught.value.code == "bad_response_status_code"
     assert attempts == 2

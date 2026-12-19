@@ -16,7 +16,9 @@ from querypilot.retrieval.api import KnowledgeRetrievalError
 
 from test_graph_context_source import _shop
 from test_graph_knowledge_source import ORDERS_TABLE, SHOP_SCOPE
-from test_graph_retrieval_source import ORDERS_HITS, _recording_retriever, _recording_table_reader, _result
+from test_graph_retrieval_source import (
+    MODEL_ERROR_CASES, ORDERS_HITS, _recording_retriever, _recording_table_reader, _result,
+)
 
 QUESTION = "List order totals"
 
@@ -150,21 +152,7 @@ def test_agent_recovers_on_third_attempt_after_connection_failure_and_timeout(tm
     assert output["result"]["rows"] == [["Ada"]]
 
 
-@pytest.mark.parametrize(
-    ("status", "code", "expected_attempts"),
-    [
-        (400, "bad_response_status_code", 3),
-        (400, "invalid_parameter", 1),
-        (400, None, 1),
-        (401, "invalid_api_key", 1),
-        (403, "permission_denied", 1),
-        (429, "rate_limit_exceeded", 3),
-        (429, "insufficient_quota", 1),
-        (429, "unknown_error", 1),
-        (429, None, 1),
-        (503, "server_error", 3),
-    ],
-)
+@pytest.mark.parametrize(("status", "code", "expected_attempts"), MODEL_ERROR_CASES)
 def test_agent_propagates_last_error_after_allowed_attempts(tmp_path, monkeypatch, status, code, expected_attempts):
     """可恢复的服务错误最多尝试三次，其他错误立即退出，调用方收到最后一次异常。"""
     attempts = 0

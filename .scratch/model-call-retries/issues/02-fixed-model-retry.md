@@ -22,3 +22,4 @@ Blocked by: 01
 
 - 2026-12-19 结对验收。固定检索遇到连续 503 时，本地拦截到的 HTTP 请求从 9 次降为 3 次，最终抛出第 3 次请求的异常。自定义生成器仍按四参数调用。
 - 运行 `uv run --no-sync pytest -q tests/test_graph_retrieval_source.py tests/test_graph_agentic_source.py tests/test_graph_context_source.py tests/test_graph_knowledge_source.py tests/test_graph_small_to_big.py tests/test_graph_eval_retrieval.py tests/test_eval.py::test_model_provider_uses_openai_compatible_client tests/contracts/test_sql_generation.py tests/architecture/test_module_boundaries.py::test_production_module_boundaries --tb=short`，88 项通过。未调用付费服务。全量测试留到工单 03 完成后。
+- 审查后让两条路径共用 10 组 HTTP 故障样例，使用同一命令复跑，93 项通过。另用离线脚本把每次抖动固定为 0.25 秒，两条路径请求的等待时长均为 1.25 秒和 2.25 秒。
