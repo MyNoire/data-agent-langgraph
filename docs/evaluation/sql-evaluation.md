@@ -32,7 +32,7 @@
 
 使用 `querypilot eval graph --context-source agentic --cases <SQL题集> --retrieval-cases <检索题集>`。Scope 按库获取，Relevant Set 按题号匹配。自主检索固定用 `agent-v1`、hybrid、开启重排、`top_k=10` 和 `columns`，每题最多检索 5 次。`--method`、`--no-rerank` 和 `--small-to-big` 会在创建运行记录前被拒绝。报告和运行配置会保留图版本、提示词版本、检索设置、渲染版本和 Scope。
 
-- `search_count` 按已执行的 `search_knowledge` 调用计数，并行调用逐个计入。整批超限时该批调用不计入。并行批次意外失败时保留已收到的各次结果和异常类别。`model_calls` 包括启动后失败的模型调用。token 用量汇总各次模型回复，用量有缺失时对应项为空。
+- `search_count` 按已处理的 `search_knowledge` 调用计数，并行调用逐个计入。参数 JSON 损坏且有调用 ID 时，图反馈 `input_error`，占用一次额度并计入 `search_count`，不执行底层检索。整批超限时该批调用全部跳过，不计入。并行批次意外失败时保留已收到的各次结果和异常类别。`model_calls` 包括启动后失败的模型调用。token 用量汇总各次模型回复，用量有缺失时对应项为空。
 - `tables_complete` 用各次检索命中的表的并集判断。`complete_at_search` 是第一次查齐 Relevant Set 的检索序号，从 1 开始。零次检索记为未查齐，未查齐的序号为空。
 - `retrieval_trace` 汇总检索次数分布、平均值、零检索题数及其内容匹配数、超限题数，以及首次查齐的时机及对应匹配数。查齐时机分为第一次、之后和未查齐，分别给出全局与分库统计。首次查齐后仍继续检索的题数是过度检索的近似值，后续检索仍可能补充列或关联信息。
 - 私有逐题记录 `searches` 保留每次的查询和命中的表，失败时记录类别。运行事件记录调用数与失败类别。`eval export-public` 导出计数、查齐时机与汇总。模型可能在 SQL 字符串里复用检索词，所以 `agentic` 的 `predicted_sql` 和 `searches` 都只进私有报告。

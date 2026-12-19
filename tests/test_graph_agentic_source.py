@@ -99,6 +99,63 @@ def _sql_response(sql: str) -> httpx.Response:
     }]})
 
 
+def test_invalid_tool_call_gets_input_error_before_sql_is_accepted(tmp_path, monkeypatch):
+    """工具参数 JSON 损坏时，先按调用 ID 反馈错误，不能提前执行同一条回复中的 SQL。"""
+    inputs, requests = [], []
+
+    def respond(request):
+        inputs.append(json.loads(request.content)["input"])
+        if len(inputs) == 1:
+            return httpx.Response(200, json={"id": "resp_1", "output": [
+                {"type": "function_call", "id": "fc_1", "call_id": "bad-1",
+                 "name": "search_knowledge", "arguments": '{"query":'},
+                {"type": "message", "id": "msg_1", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "SELECT name FROM customers", "annotations": []}]},
+            ]})
+        return _sql_response("SELECT total FROM orders ORDER BY id")
+
+    output = _invoke_with_mock_http(
+        tmp_path, monkeypatch, respond, retriever=_recording_retriever(requests, ORDERS_HITS),
+        table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}),
+    )
+
+    assert len(inputs) == 2
+    feedback, = [item for item in inputs[1] if item["type"] == "function_call_output"]
+    assert feedback["call_id"] == "bad-1"
+    assert "input_error" in feedback["output"]
+    assert requests == []
+    assert output["result"]["rows"] == [[10.0], [25.5]]
+
+
+def test_mixed_batch_returns_one_result_per_call_and_counts_both_toward_the_limit(tmp_path):
+    """首批一好一坏占两次额度，下一批三个合法调用加一个损坏调用应整批拒绝。"""
+    requests = []
+    first = AIMessage(content="", tool_calls=_search("order totals", "good-1").tool_calls,
+                      invalid_tool_calls=[{"name": "search_knowledge", "id": "bad-1", "args": '{"query":'}])
+    second = AIMessage(content="", tool_calls=[
+        {"name": "search_knowledge", "args": {"query": query}, "id": f"good-{index}"}
+        for index, query in enumerate(["customers", "order IDs", "customer IDs"], start=2)
+    ], invalid_tool_calls=[{"name": "search_knowledge", "id": "bad-2", "args": '{"query":'}])
+    model = ScriptedChatModel(first, second, AIMessage(content="SELECT total FROM orders"))
+    graph = build_query_graph(
+        _shop(tmp_path), context_source="agentic", chat_model=model,
+        retriever=_recording_retriever(requests, ORDERS_HITS),
+        table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}),
+    )
+
+    with pytest.raises(AgentLimitError, match="retrieval_limit"):
+        graph.invoke({"database_id": "shop", "question": QUESTION}, context=_context())
+
+    assert [request.query for request in requests] == ["order totals"]
+    _, second_input = model.calls
+    results = [message for message in second_input if isinstance(message, ToolMessage)]
+    assert len(results) == 2
+    by_id = {message.tool_call_id: message for message in results}
+    assert by_id["good-1"].artifact.tables == ("orders",)
+    assert by_id["bad-1"].artifact.error_type == "input_error"
+    assert by_id["bad-1"].status == "error"
+
+
 def test_agent_retries_temporary_400_with_the_same_search_result(tmp_path, monkeypatch):
     """检索后模型服务短暂不可用，重试沿用同一份工具结果，检索只执行一次。"""
     requests, inputs = [], []

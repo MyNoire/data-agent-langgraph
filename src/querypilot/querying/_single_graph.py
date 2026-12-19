@@ -13,6 +13,7 @@ from typing import Any, Literal, NoReturn
 import langsmith
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
@@ -35,7 +36,7 @@ from ._context import (
     table_chunks_of,
 )
 from ._render import StructureFormat, render_context
-from ._retrieval_tool import build_retrieval_tool
+from ._retrieval_tool import build_retrieval_tool, invalid_call_to_tool_message
 from .models import AgentLimitError, QueryContext, QueryInput, QueryOutput, QueryState, SearchOutcome
 
 GRAPH_VERSION = "single-v3"
@@ -55,7 +56,7 @@ AGENT_MODEL_NODE = "agent"
 
 
 def route_after_agent(state: QueryState) -> Literal["tools", "take_sql", "fail_retrieval_limit"]:
-    """agentic 来源里模型回复之后去哪。
+    """agentic 来源里模型回复之后去哪。参数损坏的调用和合法调用各占一次额度。
 
     参数:
         state: 图状态；messages 的最后一条是模型刚给出的回复（AIMessage）。
@@ -65,12 +66,14 @@ def route_after_agent(state: QueryState) -> Literal["tools", "take_sql", "fail_r
         "tools"：本批有 tool 调用且在上限内，去执行检索。
     """
     messages = state["messages"]
+    reply = messages[-1]
+    batch_size = len(reply.tool_calls) + len(reply.invalid_tool_calls)
+    if not batch_size:
+        return "take_sql"
     used_calls = sum(isinstance(message, ToolMessage) for message in messages)
-    if used_calls + len(state["messages"][-1].tool_calls) > RETRIEVAL_CALL_LIMIT:
+    if used_calls + batch_size > RETRIEVAL_CALL_LIMIT:
         return "fail_retrieval_limit"
-    if state["messages"][-1].tool_calls:
-        return "tools"
-    return "take_sql"
+    return "tools"
 
 
 def route_after_tools(state: QueryState) -> Literal["agent"] | Send:
@@ -305,6 +308,13 @@ def build_query_graph(
         """
         return {"messages": [agent_model.invoke([SystemMessage(AGENT_SYSTEM_PROMPT), *state["messages"]])]}
 
+    def handle_retrieval_calls(state: QueryState, config: RunnableConfig) -> dict[str, list[ToolMessage]]:
+        """ToolNode 只执行已解析的调用，参数损坏的调用也各自追加一条反馈。"""
+        reply = state["messages"][-1]
+        errors = [invalid_call_to_tool_message(call) for call in reply.invalid_tool_calls]
+        results = tool_node.invoke(state, config=config)["messages"] if reply.tool_calls else []
+        return {"messages": [*results, *errors]}
+
     def fail_retrieval(failure: tuple[str, str]) -> NoReturn:
         """抛出路由选中的检索失败，沿用工具给出的类别和原因。"""
         error_type, reason = failure
@@ -345,10 +355,11 @@ def build_query_graph(
     )
     if context_source == "agentic":
         search_tool = build_retrieval_tool(retriever=retriever, table_chunk_reader=table_chunk_reader)
+        tool_node = ToolNode([search_tool])
         agent_model = (chat_model if chat_model is not None else build_chat_model(settings)).bind_tools([search_tool])
         builder.add_node("load_schema", start_agent)
         builder.add_node(AGENT_MODEL_NODE, call_model, retry_policy=model_node_retry_policy)
-        builder.add_node("tools", ToolNode([search_tool]))
+        builder.add_node("tools", handle_retrieval_calls)
         builder.add_node("fail_retrieval", fail_retrieval)
         builder.add_node("fail_retrieval_limit", fail_retrieval_limit)
         builder.add_conditional_edges(AGENT_MODEL_NODE, route_after_agent, ["tools", "take_sql", "fail_retrieval_limit"])

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 
+from langchain_core.messages import InvalidToolCall, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import ToolRuntime
 from pydantic import ValidationError
@@ -23,6 +24,15 @@ def _failure(error_type: str, reason: str) -> tuple[str, SearchOutcome]:
     outcome = SearchOutcome(error_type=error_type, reason=reason)
     advice = "可以改写查询后重试" if outcome.retryable else "不要重试"
     return f"类别: {error_type}\n原因: {reason}\n{advice}", outcome
+
+
+def invalid_call_to_tool_message(call: InvalidToolCall) -> ToolMessage:
+    """按原调用 ID 反馈参数解析失败，不把损坏的参数传给检索器。"""
+    if call["id"] is None:
+        raise ValueError("工具调用缺少 ID，无法配对错误反馈")
+    content, outcome = _failure("input_error", "工具参数无法解析，请用合法 JSON 对象提供 query 字符串")
+    return ToolMessage(name=call["name"], tool_call_id=call["id"], status="error",
+                       content=content, artifact=outcome)
 
 
 def build_retrieval_tool(
