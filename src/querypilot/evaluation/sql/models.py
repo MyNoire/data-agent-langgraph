@@ -7,6 +7,26 @@ CaseOutcome = Literal["matched", "mismatched", "error"]
 RunStatus = Literal["completed", "model_unavailable", "no_predictions"]
 
 
+class SearchRecord(TypedDict):
+    """一次自主检索的私有记录。"""
+
+    query: str | None
+    tables: NotRequired[list[str]]
+    error_type: NotRequired[str]
+
+
+class ModelFailure(TypedDict):
+    """模型节点一次失败尝试的私有诊断，调用和尝试序号均从 1 开始。"""
+
+    node: str
+    model_call: int
+    attempt: int
+    error_type: str
+    http_status: NotRequired[int]
+    error_code: NotRequired[str]
+    request_id: NotRequired[str]
+
+
 class CaseRecord(TypedDict):
     """一题的原始评测记录；SQL、问题和错误详情只写入非公开结果。"""
 
@@ -24,11 +44,18 @@ class CaseRecord(TypedDict):
     error: NotRequired[str]
     error_type: NotRequired[str]
     graph_run_id: NotRequired[str]
+    repeat: NotRequired[int]
     row_count: NotRequired[int]
     frozen: NotRequired[bool]
     prompt_tokens: NotRequired[int | None]
     completion_tokens: NotRequired[int | None]
     tables_complete: NotRequired[bool]
+    search_count: NotRequired[int]
+    model_calls: NotRequired[int]
+    model_retries: NotRequired[int]
+    model_failures: NotRequired[list[ModelFailure]]
+    complete_at_search: NotRequired[int | None]
+    searches: NotRequired[list[SearchRecord]]
 
 
 class EvalSummary(TypedDict):
@@ -71,6 +98,8 @@ class EvalReport(TypedDict):
     token_usage: NotRequired[dict[str, dict]]
     graph_version: NotRequired[str]
     workers: NotRequired[int]
+    repeats: NotRequired[int]
+    repeat_summary: NotRequired[dict]
     context_source: NotRequired[str]
     structure_format: NotRequired[str]
     schema_render_version: NotRequired[str]
@@ -81,4 +110,6 @@ class EvalReport(TypedDict):
     small_to_big: NotRequired[bool]
     retrieval: NotRequired[list[dict[str, str | None]]]
     tables_complete: NotRequired[dict[str, dict]]
+    retrieval_trace: NotRequired[dict]
+    retrieval_limit: NotRequired[int]
 

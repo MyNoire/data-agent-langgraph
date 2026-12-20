@@ -9,7 +9,7 @@
 ~~~text
 src/querypilot/
   entrypoints/       HTTP、命令解析和错误映射
-  querying/          组织一次自然语言查询，保留原四节点图
+  querying/          组织一次自然语言查询，包括固定检索与自主检索
   sql_generation/    提示词、模型请求、SQL 文本清理
   databases/         数据库登记、结构、安全检查、只读执行
   evaluation/        对外统一出口，内部三项职责分开
@@ -34,14 +34,20 @@ tests/architecture/test_module_boundaries.py 检查方向、跨模块私有访�
 | 从哪里导入 | 操作与返回 | 失败和副作用 |
 | --- | --- | --- |
 | querying.api | ask(database_id, question, settings, *, generator=..., run_context=None) → 原 sql/result | 创建查询记录；模型和数据库错误保留；没有检索、修复、重试 |
-| querying.api | build_query_graph(settings, *, generator=..., run_context=None, context_source="schema", knowledge_reader=load_scope_chunks, structure_format="columns", retriever=retrieve_knowledge, table_chunk_reader=load_table_chunks, method="hybrid", rerank=True) → 编译图；GRAPH_VERSION 为图版本，ContextSource 为可选的 Schema 来源（schema / ddl / knowledge / retrieval），RETRIEVAL_TOP_K 为检索取的 Hit 数（10）；QueryContext 是运行时 context（"database_id → Knowledge Scope"对照表，以及启动核对停用的库） | 编译不建运行目录；手动执行时提供任务上下文；不认识的 context_source 在编译时抛 ValueError。knowledge 路径为 load_schema → load_knowledge → build_context，retrieval 路径为 load_schema → retrieve → build_context，两者调用时都传 context=QueryContext(...)；对照表里没有当前库时抛 KeyError，检索没有命中或失败时抛 KnowledgeRetrievalError（no_match / input_error / embedding_error / rerank_error 等），都不调用模型、不退回其他来源；Scope 不进图状态和输出；retrieval 只给模型被命中的表，AST 检查仍允许这个库的全部表；编译时用 `langsmith.configure(enabled=False)` 关闭本进程的 LangSmith 追踪，环境变量打开了也不上传（运行数据里有问题原文、Schema、Hit 正文、SQL 和结果行） |
+| querying.api | build_query_graph(settings, *, generator=..., run_context=None, context_source="schema", knowledge_reader=load_scope_chunks, structure_format="columns", retriever=retrieve_knowledge, table_chunk_reader=load_table_chunks, method="hybrid", rerank=True, small_to_big=False, chat_model=None) → 编译图；GRAPH_VERSION 当前为 single-v3，ContextSource 可选 schema / ddl / knowledge / retrieval / agentic，RETRIEVAL_TOP_K 为检索取的 Hit 数（10）；QueryContext 是运行时 context（"database_id → Knowledge Scope"对照表，以及启动核对停用的库） | 编译不建运行目录；手动执行时提供任务上下文；不认识的 context_source 在编译时抛 ValueError。knowledge 路径为 load_schema → load_knowledge → build_context，retrieval 路径为 load_schema → retrieve → build_context，两者调用时都传 context=QueryContext(...)；对照表里没有当前库时抛 KeyError，检索没有命中、命中的表缺表 Chunk 或检索失败时抛 KnowledgeRetrievalError（no_match / knowledge_state_error / input_error / embedding_error / rerank_error 等），都不调用模型、不退回其他来源；Scope 不进图状态和输出；retrieval 只给模型被命中的表，AST 检查仍允许这个库的全部表；编译时用 `langsmith.configure(enabled=False)` 关闭本进程的 LangSmith 追踪，环境变量打开了也不上传（运行数据里有问题原文、Schema、Hit 正文、SQL 和结果行） |
 | querying.api | start_serving(path=config/active_corpus.json, settings=None) → QueryContext：用户端启动时读一次 Active Corpus，逐库核对 Schema Version | 只读配置文件，不热加载、不连知识库；关闭本进程的 LangSmith 追踪；文件缺失、不可读或不符合格式时抛 KnowledgeRetrievalError（configuration_error）。按 settings.data_dir 的登记找到每个库，用 retrieval 的 check_schema_version 只读核对一次：通过的库进 knowledge_scopes；未通过的库只在本次启动中停用，进 unavailable_databases（结构变了为 knowledge_stale；未登记、文件不可用、提取结构失败、含有视图为 database_unavailable），其他库照常。只比结构，只改数据时仍可用；发现不了启动之后的改表，也发现不了只改数据造成的取值样例过期；停用时不另外通知，改了结构要重建知识、改配置并重启。目前没有入口调用它：ask 不读这份配置，评测也不读 |
-| querying.api | build_retrieval_tool(*, retriever=retrieve_knowledge, table_chunk_reader=load_table_chunks) → LangChain tool `search_knowledge`：模型只给 query，拿到当前库的候选知识 | 库取自运行状态的 database_id，Knowledge Scope 取自运行时 context（QueryContext），模型多给的参数不生效；固定 hybrid + 重排、top_k=RETRIEVAL_TOP_K、三种知识类型、不展开；返回命中的表名（按名次）、"候选不保证足以回答"的固定说明和 columns 写法的 Retrieval Context，后者与 retrieval 来源逐字相同；不设分数阈值。tool 自己不关追踪，用户端先调用 start_serving 再使用它。预期内的失败返回三行文本：类别、原因、能否改写查询后重试（input_error、no_match 可以，其余不要重试）；已归类的有启动核对停用的库（沿用启动时的类别 knowledge_stale / database_unavailable，不检索）、当前库没有在用语料（scope_not_configured，不检索）、查询为空或过长或没有有效词（input_error）、没有候选（no_match）和检索或读表 Chunk 时检索层报的其他 KnowledgeRetrievalError（沿用类别）；失败时只检索一次，不换方法或来源。命中的表缺表 Chunk 时为 knowledge_state_error。失败文本不含查询原文、SQL 或连接串。模型没给 query 或类型不对时由框架回传参错误，tool 不执行；tool 内部意外的 ValidationError 换成 RuntimeError 抛给调用方（原错误在异常链里），不让 ToolNode 当成传参错误。缺 Embedding、Reranker 配置或 reader 连接串，缺 openai SDK 或 psycopg 驱动时为 configuration_error、不要重试。目前没有调用方：没有接进查询图，ask 也不用它 |
+| querying.api | build_retrieval_tool(*, retriever=retrieve_knowledge, table_chunk_reader=load_table_chunks) → LangChain tool `search_knowledge`：模型只给 query，拿到当前库的候选知识 | 库取自运行状态的 database_id，Knowledge Scope 取自运行时 context（QueryContext），模型多给的参数不生效；固定 hybrid + 重排、top_k=RETRIEVAL_TOP_K、三种知识类型、不展开；每次调用返回给模型的文本和给图的结构化结果 SearchOutcome（ToolNode 放进 ToolMessage 的 content 和 artifact）。成功时文本是命中的表名（按名次）、"候选不保证足以回答"的固定说明和 columns 写法的 Retrieval Context，后者与 retrieval 来源逐字相同，SearchOutcome 带同样顺序的表名；不设分数阈值。检索、读表 Chunk 和缺表检查与 retrieval 来源共用同一份代码。tool 自己不关追踪，编译查询图时统一关闭追踪。预期内的失败时 SearchOutcome 带类别，文本是三行：类别、原因、能否改写查询后重试（只看 SearchOutcome.retryable：input_error、no_match 可以，其余不要重试）；已归类的有启动核对停用的库（沿用启动时的类别 knowledge_stale / database_unavailable，不检索）、当前库没有在用语料（scope_not_configured，不检索）、查询为空或过长或没有有效词（input_error）、没有候选（no_match）和检索或读表 Chunk 时检索层报的其他 KnowledgeRetrievalError（沿用类别）；失败时只检索一次，不换方法或来源。命中的表缺表 Chunk 时为 knowledge_state_error。失败文本不含查询原文、SQL 或连接串。模型没给 query 或类型不对时由框架回传参错误，tool 不执行，那条消息没有 artifact；tool 内部意外的 ValidationError 换成 RuntimeError 抛给调用方（原错误在异常链里），不让 ToolNode 当成传参错误。缺 Embedding、Reranker 配置或 reader 连接串，缺 openai SDK 或 psycopg 驱动时为 configuration_error、不要重试。agentic 来源通过 ToolNode 调用此 tool |
 | querying.api | assemble_context(hits, table_chunks) → list[TableContext]；render_context(context, *, structure_format, table_ddl=None) → Schema 文本（规则版本 SCHEMA_RENDER_VERSION） | 都是纯函数：前者把 Hit 按所属的表归拢成 Retrieval Context（关系归源表），后者按行标签筛选 Chunk 正文，columns / ddl 两种结构写法；图的 build_context 节点调用它们 |
-| sql_generation.api | direct_prompt → 文本；generate_sql(question, schema, evidence, settings) → GeneratedSql（SQL 和接口报告的 token 用量） | 前者纯计算，后者请求模型；direct-v2、超时与客户端参数保持 |
+| sql_generation.api | direct_prompt → 文本；generate_sql(question, schema, evidence, settings, *, max_retries=DEFAULT_MAX_RETRIES) → GeneratedSql（SQL 和接口报告的 token 用量）；build_chat_model(settings) → 支持绑定工具的聊天模型；strip_sql_fence(text) → 候选 SQL | 直接生成用 `direct-v2`，自主检索用已批准并冻结的 `agent-v1`。自主检索模型沿用模型地址、名称、密钥和可选温度，超时 60 秒，模型调用失败直接抛出 |
 | databases.api | DatabaseRegistry(data_dir).list/register/get → 登记映射或路径 | 注册写索引；不接受 data_dir 以外的源。登记只经管理员 CLI `querypilot data register`（被拒时类别为 registry_rejected，不改登记表；没有权限、写登记表失败等其他 I/O 错误按异常类别报告）；业务用户的 HTTP 只列库、读结构和执行查询，没有 `POST /databases` |
 | databases.api | get_schema(database_id, settings) → 表名到列名；format_schema → 文本；get_table_ddl(database_id, settings) → 表名到 CREATE TABLE 原文 | 自行定位；未知 ID 抛 RegistryError；结构读取不建任务 |
 | databases.api | validate_sql → 受限 SQL；execute_sql(database_id, sql, settings, *, run_context=None) → QueryResult | 自行定位、检查和只读执行；保留行数、时间、字节限制 |
+
+`agentic` 通过 `load_schema → agent ⇄ tools` 让模型自主检索，再经 `take_sql → validate_sql → execute_sql` 清理围栏、校验 SQLite AST 并只读执行。模型首轮只看到问题和系统提示，Knowledge Scope 经 `QueryContext` 传给工具。按各轮模型回复汇总 token，用量缺失的项目记为空。图输出为 `sql` 和 `result`。
+
+固定检索的 `generate_sql` 节点和自主检索的 `agent` 节点共用 LangGraph 重试策略，两者的默认模型客户端都关闭 SDK 重试。每次进入节点，`sql_generation.api.is_retryable_model_error` 负责判断是否重试。连接失败、超时、5xx、错误码为 `bad_response_status_code` 的 400 和错误码为 `rate_limit_exceeded` 的 429 最多尝试 3 次（含首次）。重试沿用已组装的上下文或消息，不重复检索。次数耗尽后抛出最后一次异常。图外直接评测和 `schema`、`ddl`、`knowledge` 来源沿用 SDK 默认重试。
+
+每次查询最多调用 `search_knowledge` 5 次（`RETRIEVAL_CALL_LIMIT`），同一批里的调用逐个计数。新一批会超过上限时，图在执行工具前抛出 `AgentLimitError("retrieval_limit")`。如果本批结果中有不可重试的失败，图按消息顺序取第一个，沿用 `SearchOutcome` 的类别和原因抛出 `KnowledgeRetrievalError`。`input_error`、`no_match` 和框架返回的参数错误可以反馈给模型改写查询。
 
 QueryResult 保留 sql/columns/rows/row_count/elapsed_ms；数据库 API 中的二进制字段仍是原 bytes。私有 JSON 归档对二进制值使用可逆的 base64 标签，普通文本与数值不改；HTTP 保留原来的成功序列化。错误包括 RegistryError、SqlRejected、QueryLimitError 和 SQLite 错误，HTTP 在入口层转换状态码。
 
@@ -134,7 +140,11 @@ querypilot.evaluation.api 提供 run_direct/run_graph，返回原 EvalReport；r
 
 这些完整操作只在 `evaluation/sql/api.py` 实现，根 `evaluation.api` 普通重导出同一个函数和类型，不再包一层转发。调用方原有导入不变；已有 generator 参数继续用于固定生成器注入。SQL 批次沿用 operation=evaluation，实际最外层配置标明 mode=sql；完整无预测报告仍是完成批次，不因搬迁改成命令失败。
 
-read_report(source) 显式读取旧 JSON 或完整的新评测运行目录，不寻找“最新”。export_public(source, destination) 按原白名单排他写新文件，仍可能含 predicted_sql，分享前要检查；不会上传。
+`run_graph` 的 `repeats` 让同一配置完整跑题集多遍。每遍沿用 `workers` 并发，完成后再开始下一遍。报告按遍次和题集顺序保存，冻结与非冻结题分别汇总。`pass^k` 只对非冻结题按题集位置配对各遍，严格和内容两个口径分别统计每遍均匹配的题数。
+
+`agentic` 和 `retrieval` 都使用同一题集提供的 Scope 与 Relevant Set。`agentic` 评测从图的消息与工具回调读取逐次检索轨迹，记录调用次数、首次拿全表的时机和失败类别。从评测入口调用时，`retrieval` 整批共用检索客户端，`agentic` 走查询图工具的默认检索入口。
+
+`read_report(source)` 显式读取旧 JSON 或指定的完整评测运行目录。`export_public(source, destination)` 按白名单写入新文件。`agentic` 的 `predicted_sql` 和 `searches` 保存在私有报告，公开导出保留检索计数和汇总。其他来源的公开报告可能含 `predicted_sql`，分享前要检查。
 
 BIRD 的 fetch/import/select/freeze/prepare 逻辑归 evaluation/datasets；命令层只适配参数。搬迁没有重新下载、选题或冻结正式数据。
 

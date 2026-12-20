@@ -14,6 +14,8 @@ dependencies = [
   "langchain-core>=1,<2",
   # 查询图编译时和用户端启动时用 langsmith.configure 关闭追踪，所以声明为直接依赖。
   "langsmith>=0.14,<1",
+  # agentic 来源的聊天模型：绑定检索 tool，配合 LangGraph 的 ToolNode 和消息状态。
+  "langchain-openai>=1,<2",
 ]
 
 [project.scripts]

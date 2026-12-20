@@ -97,6 +97,75 @@ def summarize_token_usage(records: list[CaseRecord]) -> dict[str, dict]:
     return usage
 
 
+def _completion_timing(records: list[CaseRecord]) -> dict:
+    """按首次拿全的时机统计题数、严格匹配数和内容匹配数。"""
+    timing = {key: {"cases": 0, "matched": 0, "content_matched": 0} for key in ("first", "later", "incomplete")}
+    for record in records:
+        at = record["complete_at_search"]
+        group = timing["incomplete" if at is None else "first" if at == 1 else "later"]
+        group["cases"] += 1
+        group["matched"] += record["execution_match"]
+        group["content_matched"] += record["content_match"]
+    return timing
+
+
+def summarize_retrieval_trace(records: list[CaseRecord]) -> dict:
+    """汇总自主检索调用数、拿全时机和过度检索近似值。"""
+    counts = Counter(record["search_count"] for record in records)
+    databases: dict[str, list[CaseRecord]] = {}
+    for record in records:
+        databases.setdefault(record["database_id"], []).append(record)
+    return {
+        "search_count_distribution": {str(count): cases for count, cases in sorted(counts.items())},
+        "mean_search_count": sum(record["search_count"] for record in records) / len(records) if records else None,
+        "zero_search": {"cases": counts[0], "content_matched": sum(
+            record["content_match"] for record in records if record["search_count"] == 0)},
+        "retrieval_limit_cases": sum(record.get("error_type") == "retrieval_limit" for record in records),
+        "potential_over_retrieval_cases": sum(
+            record["complete_at_search"] == 1 and record["search_count"] > 1 for record in records),
+        "completion_timing": {
+            "overall": _completion_timing(records),
+            "by_database": {database: _completion_timing(group) for database, group in databases.items()},
+        },
+    }
+
+
+def summarize_repeats(records: list[CaseRecord], repeats: int) -> dict:
+    """按遍次统计两种匹配，并按题集位置计算非冻结题的 pass^k。"""
+    questions_per_repeat = len(records) // repeats
+    rounds = [records[i * questions_per_repeat:(i + 1) * questions_per_repeat] for i in range(repeats)]
+    metrics: tuple[tuple[str, Literal["execution_match", "content_match"]], ...] = (
+        ("strict_matched", "execution_match"), ("content_matched", "content_match"),
+    )
+    splits = (("non_frozen", False), ("frozen", True))
+    counts_by_repeat: list[dict[str, dict[str, int]]] = []
+    for round_records in rounds:
+        counts = {}
+        for split, frozen in splits:
+            group = [record for record in round_records if (record.get("frozen") is True) == frozen]
+            counts[split] = {"cases": len(group), **{
+                name: sum(record["outcome"] != "error" and record[key] for record in group)
+                for name, key in metrics}}
+        counts_by_repeat.append(counts)
+
+    mean_and_range: dict[str, dict[str, dict[str, float | int]]] = {}
+    for split, _ in splits:
+        mean_and_range[split] = {}
+        for name, _ in metrics:
+            values = [round_counts[split][name] for round_counts in counts_by_repeat]
+            mean_and_range[split][name] = {"mean": statistics.fmean(values), "min": min(values), "max": max(values)}
+
+    non_frozen = [attempts for attempts in zip(*rounds) if attempts[0].get("frozen") is not True]
+    pass_k = {"cases": len(non_frozen), **{
+        name: sum(all(record["outcome"] != "error" and record[key] for record in attempts) for attempts in non_frozen)
+        for name, key in metrics}}
+    return {
+        "by_repeat": [{"repeat": number, **counts} for number, counts in enumerate(counts_by_repeat, start=1)],
+        "mean_and_range": mean_and_range,
+        "pass_k": pass_k,
+    }
+
+
 def build_report(*, cases_path: Path, case_bytes: bytes, settings: Settings,
                  provider: EvalProvider, run_id: str, records: list[CaseRecord],
                  evidence_mode: str | None, prompt_version: str | None,

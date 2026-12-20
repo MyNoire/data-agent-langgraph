@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
+from openai import DEFAULT_MAX_RETRIES
 
 from querypilot.runtime.api import Settings
 from querypilot.databases.api import DatabaseRegistry
@@ -111,6 +112,7 @@ def test_model_provider_uses_openai_compatible_client(tmp_path, monkeypatch):
     assert captured["model"] == "qwen"
     assert "items(id)" in captured["messages"][0]["content"]
     assert captured["base_url"] == "http://localhost:1234/v1"
+    assert captured.get("max_retries", DEFAULT_MAX_RETRIES) == DEFAULT_MAX_RETRIES
     assert "temperature" not in captured
     assert "count only active items" not in captured["messages"][0]["content"]
     assert result["evidence_mode"] == "none"

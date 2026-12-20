@@ -29,15 +29,14 @@ def run(args, settings) -> int:
     elif args.action == "direct":
         config = sql_run_config(args.cases, settings, args.provider, args.evidence_mode)
     else:
-        # knowledge / retrieval 来源的 Scope 来自检索题集；其他来源不读它。
         knowledge_scopes = (knowledge_scopes_from_cases(args.retrieval_cases)
                             if args.context_source in KNOWLEDGE_SOURCES else None)
-        graph_options = {"workers": args.workers, "context_source": args.context_source,
+        graph_options = {"workers": args.workers, "repeats": args.repeats, "context_source": args.context_source,
                          "structure_format": args.structure_format, "knowledge_scopes": knowledge_scopes,
-                         "method": args.method, "rerank": args.rerank, "small_to_big": args.small_to_big,
-                         # retrieval 来源按 Relevant Set 判断每题的表是否拿全。
+                         "method": args.method if args.context_source != "agentic" else None,
+                         "rerank": args.rerank, "small_to_big": args.small_to_big,
                          "relevant_tables": (relevant_tables_from_cases(args.retrieval_cases)
-                                             if args.context_source == "retrieval" else None)}
+                                             if args.context_source in ("retrieval", "agentic") else None)}
         config = sql_run_config(args.cases, settings, "graph", "none", **graph_options)
     with task_run("evaluation", settings, command=args.action, private=True, config=config) as context:
         context.attach_stream(sys.stderr)

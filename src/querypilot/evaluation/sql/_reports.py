@@ -4,8 +4,11 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
+from typing import cast
 
 from querypilot.runtime.api import publish_json, read_run_result
+from ._results import summarize_retrieval_trace
+from .models import CaseRecord
 
 TOP_LEVEL = (
     "dataset_sha256", "provider", "status", "run_id", "summary", "evidence_mode", "model",
@@ -75,6 +78,12 @@ def _validate_run_report(raw: dict) -> None:
         raise ValueError("missing evaluation graph version")
 
     records = raw["records"]
+    repeats = raw.get("repeats", 1)
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("invalid evaluation repeat count")
+    questions_per_repeat, remainder = divmod(len(records), repeats)
+    if remainder:
+        raise ValueError("inconsistent evaluation repeat count")
     for index, record in enumerate(records):
         text_fields = ("database_id", "question", "outcome")
         flags = ("evidence_used", "valid_sql", "execution_match")
@@ -86,6 +95,8 @@ def _validate_run_report(raw: dict) -> None:
             raise ValueError("invalid evaluation question identifier")
         if type(record.get("index")) is not int or record["index"] != index or not _number(record.get("latency_ms")):
             raise ValueError("invalid evaluation case index or latency")
+        if repeats > 1 and (type(record.get("repeat")) is not int or record["repeat"] != index // questions_per_repeat + 1):
+            raise ValueError("invalid evaluation case repeat")
         if any(key in record and type(record[key]) is not str for key in ("predicted_sql", "error", "error_type", "graph_run_id")):
             raise ValueError("invalid evaluation optional case text")
         if "row_count" in record and (type(record["row_count"]) is not int or record["row_count"] < 0):
@@ -122,13 +133,47 @@ def _validate_run_report(raw: dict) -> None:
 
 
 def export_public(source: Path, destination: Path) -> dict:
-    """按原字段白名单导出，返回导出数据；目标已存在时拒绝覆盖。
+    """按字段白名单导出，返回导出数据；目标已存在时拒绝覆盖。
 
     参数：source 是显式报告位置，destination 是新文件。
-    副作用：新建父目录及结果文件；可能包含 predicted_sql，调用方须审查后分享。
+    副作用：新建父目录及结果文件，直接生成和没有重试记录的固定检索报告可能导出 predicted_sql。
     """
     raw = read_report(source)
     public = {key: raw[key] for key in TOP_LEVEL if key in raw}
-    public["records"] = [{key: record[key] for key in RECORD if key in record} for record in raw["records"]]
+    agentic = raw.get("context_source") == "agentic"
+    hide_sql = agentic or (
+        raw.get("context_source") == "retrieval" and any("model_retries" in row for row in raw["records"])
+    )
+    fields = tuple(key for key in RECORD if key != "predicted_sql") if hide_sql else RECORD
+    records = [{key: record[key] for key in fields if key in record} for record in raw["records"]]
+    public["records"] = records
+    repeats = raw.get("repeats")
+    if type(repeats) is int and repeats >= 1:
+        public["repeats"] = repeats
+    for original, exported in zip(raw["records"], records):
+        repeat = original.get("repeat")
+        if type(repeat) is int and repeat >= 1:
+            exported["repeat"] = repeat
+    if agentic:
+        limit = raw.get("retrieval_limit")
+        if type(limit) is int and limit > 0:
+            public["retrieval_limit"] = limit
+        for original, exported in zip(raw["records"], records):
+            for key in ("search_count", "model_calls"):
+                value = original.get(key)
+                if type(value) is int and value >= 0:
+                    exported[key] = value
+            complete_at = original.get("complete_at_search")
+            if "complete_at_search" in original and (complete_at is None or type(complete_at) is int and complete_at > 0):
+                exported["complete_at_search"] = complete_at
+        # 用已筛选的逐题指标重建汇总，避免透传输入 JSON 中的私有字段。
+        if "retrieval_trace" in raw and all(
+            "search_count" in record and "complete_at_search" in record and type(record.get("database_id")) is str
+            and type(record.get("execution_match")) is bool and type(record.get("content_match")) is bool
+            for record in records
+        ):
+            summary_records = [dict(record, error_type=original.get("error_type"))
+                               for original, record in zip(raw["records"], records)]
+            public["retrieval_trace"] = summarize_retrieval_trace(cast(list[CaseRecord], summary_records))
     publish_json(destination, public)
     return public

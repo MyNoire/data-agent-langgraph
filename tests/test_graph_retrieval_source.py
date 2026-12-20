@@ -2,17 +2,34 @@
 
 from hashlib import sha256
 
+import httpx
 import pytest
+from openai import APIStatusError, APITimeoutError
 
 from querypilot.querying.api import QueryContext, build_query_graph
 from querypilot.retrieval.api import (
     KnowledgeRetrievalError, KnowledgeScope, RetrievalHit, RetrievalRequest, RetrievalResult,
 )
+from querypilot.sql_generation.api import GeneratedSql
 
 from test_graph_context_source import _recording_generator, _shop
-from test_graph_knowledge_source import ORDERS_FK0, ORDERS_TABLE, ORDERS_TOTAL, SHOP_SCOPE, _hit
+from test_graph_knowledge_source import ORDERS_FK0, ORDERS_TABLE, ORDERS_TOTAL, SHOP_CHUNKS, SHOP_SCOPE, _hit
 
 QUESTION = "List order totals"
+
+# 固定检索和自主检索采用同一组 HTTP 状态码、错误码和预期请求次数。
+MODEL_ERROR_CASES = [
+    (400, "bad_response_status_code", 3),
+    (400, "invalid_parameter", 1),
+    (400, None, 1),
+    (401, "invalid_api_key", 1),
+    (403, "permission_denied", 1),
+    (429, "rate_limit_exceeded", 3),
+    (429, "insufficient_quota", 1),
+    (429, "unknown_error", 1),
+    (429, None, 1),
+    (503, "server_error", 3),
+]
 
 # 检索只命中 orders 的一列和一条关系；customers 一个 Hit 都没有。
 ORDERS_HITS = [
@@ -75,6 +92,98 @@ def test_retrieval_source_gives_the_model_only_the_tables_its_hits_belong_to(tmp
     assert output["result"]["rows"] == [[10.0], [25.5]]
 
 
+def test_fixed_retrieval_reuses_context_after_model_timeout(tmp_path, monkeypatch):
+    """生成 SQL 首次超时后，沿用已组装的上下文重试，检索与读表各执行一次。"""
+    requests, reads, inputs = [], [], []
+
+    def generate(question, schema, evidence, settings):
+        inputs.append((question, schema, evidence))
+        if len(inputs) == 1:
+            raise APITimeoutError(request=httpx.Request("POST", "https://model.example.test/v1/chat/completions"))
+        return GeneratedSql("SELECT total FROM orders ORDER BY id")
+
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    graph = build_query_graph(
+        _shop(tmp_path), context_source="retrieval", generator=generate,
+        retriever=_recording_retriever(requests, ORDERS_HITS),
+        table_chunk_reader=_recording_table_reader(reads, {"orders": ORDERS_TABLE}),
+    )
+    output = graph.invoke({"database_id": "shop", "question": QUESTION},
+                          context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+    first, retried = inputs
+    assert first == retried
+    question, schema, evidence = retried
+    assert question == QUESTION and evidence == ""
+    assert '表 "orders"' in schema
+    assert [request.query for request in requests] == [QUESTION]
+    assert reads == [(SHOP_SCOPE, ["orders"])]
+    assert output["result"]["rows"] == [[10.0], [25.5]]
+
+
+def _invoke_with_mock_http(tmp_path, monkeypatch, source, respond):
+    """拦截默认生成器发出的 HTTP 请求，保留 SDK 的异常转换和重试行为。"""
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    settings = _shop(tmp_path).model_copy(update={
+        "model_base_url": "https://model.example.test/v1", "model_api_key": "test-key", "model_name": "test-model",
+    })
+    graph = build_query_graph(
+        settings, context_source=source, knowledge_reader=lambda scope: SHOP_CHUNKS,
+        retriever=_recording_retriever([], ORDERS_HITS),
+        table_chunk_reader=_recording_table_reader([], {"orders": ORDERS_TABLE}),
+    )
+    return graph.invoke({"database_id": "shop", "question": QUESTION},
+                        context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+
+def _model_error_response(request, status, code, attempt):
+    """两种模型客户端接收同样的故障响应，每次尝试有独立的请求 ID。"""
+    error = {"message": "Model request failed"}
+    if code is not None:
+        error["code"] = code
+    return httpx.Response(status, request=request, headers={"x-request-id": f"req-{attempt}"}, json={"error": error})
+
+
+@pytest.mark.parametrize(("status", "code", "expected_attempts"), MODEL_ERROR_CASES)
+def test_fixed_retrieval_limits_http_attempts_on_service_failure(tmp_path, monkeypatch, status, code, expected_attempts):
+    """固定检索的默认生成器只由图层重试，额度耗尽或参数错误时只发一次请求。"""
+    requests = []
+
+    def respond(client, request, **kwargs):
+        requests.append(request)
+        return _model_error_response(request, status, code, len(requests))
+
+    with pytest.raises(APIStatusError) as caught:
+        _invoke_with_mock_http(tmp_path, monkeypatch, "retrieval", respond)
+
+    assert len(requests) == expected_attempts
+    assert all(request.url.path == "/v1/chat/completions" for request in requests)
+    assert caught.value.request_id == f"req-{expected_attempts}"
+    assert caught.value.code == code
+
+
+@pytest.mark.parametrize("source", ["schema", "ddl", "knowledge"])
+def test_other_sources_keep_sdk_retries_only(tmp_path, monkeypatch, source):
+    """SDK 会重试首次 503，随后收到的特定 400 不触发图层重试。"""
+    attempts = 0
+
+    def respond(client, request, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, request=request, json={"error": {"message": "Service unavailable"}})
+        return httpx.Response(400, request=request, json={
+            "error": {"code": "bad_response_status_code", "message": "Model request failed"},
+        })
+
+    with pytest.raises(APIStatusError) as caught:
+        _invoke_with_mock_http(tmp_path, monkeypatch, source, respond)
+
+    assert caught.value.code == "bad_response_status_code"
+    assert attempts == 2
+
+
 def test_retrieval_config_can_be_changed_when_the_graph_is_compiled(tmp_path):
     """输入：编译时 method="lexical"、rerank=False。输出：检索请求带着这两项，top_k 仍是 10。"""
     requests = []
@@ -123,6 +232,25 @@ def test_every_retrieval_failure_fails_the_request_before_the_model(tmp_path, re
         with pytest.raises(KnowledgeRetrievalError) as caught:
             graph.invoke(request, context=context)
         assert caught.value.error_type == expected
+    assert schemas == []
+
+
+def test_a_hit_table_without_its_table_chunk_fails_as_a_knowledge_state_error_before_the_model(tmp_path):
+    """输入：检索命中 orders 的一列和一条关系，但按 Scope 读表 Chunk 时读不到 orders（读取层按契约略过不存在的表）。
+
+    输出：请求以 KnowledgeRetrievalError（knowledge_state_error）失败，与检索 tool 的类别相同；模型没被调用。
+    """
+    schemas = []
+    graph = build_query_graph(_shop(tmp_path), context_source="retrieval",
+                              generator=_recording_generator(schemas, "SELECT total FROM orders"),
+                              retriever=_recording_retriever([], ORDERS_HITS),
+                              table_chunk_reader=lambda scope, tables: {})
+
+    with pytest.raises(KnowledgeRetrievalError) as caught:
+        graph.invoke({"database_id": "shop", "question": QUESTION},
+                     context=QueryContext(knowledge_scopes={"shop": SHOP_SCOPE}))
+
+    assert caught.value.error_type == "knowledge_state_error"
     assert schemas == []
 
 
